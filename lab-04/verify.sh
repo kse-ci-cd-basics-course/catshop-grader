@@ -40,9 +40,12 @@ while [ $# -gt 0 ]; do
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
+# `pool` was in this list and never had a dispatch branch, so it reported an
+# empty section and exited 0 — green, and meaningless. Every name here must
+# have a branch in the case at the bottom of the file.
 case "$SECTION" in
-  config|stack|drift|pool) : ;;
-  "") echo "--section is required: config | stack | drift | pool" >&2; exit 2 ;;
+  config|stack|drift) : ;;
+  "") echo "--section is required: config | stack | drift" >&2; exit 2 ;;
   *)  echo "unknown section '$SECTION'" >&2; exit 2 ;;
 esac
 

@@ -294,13 +294,22 @@ jobs:
           echo "::error::a second plan still wants changes; this configuration is not convergent"
           exit 1
 
+      # Drift is a BONUS section as of 2026-12-01, so it reports and can never
+      # cost a mark. The required pair is the stack that applies and the second
+      # plan that is empty.
       - name: drift, and the plan that notices it
         if: inputs.drift_check && steps.mode.outputs.mode == 'apply'
+        continue-on-error: true
         run: |
           set -euo pipefail
           # Whatever they called it. Grepping for a name this workflow invented
           # would only ever work for the course's own fixture.
-          victim=$(docker ps --format '{{.Names}}' | head -1)
+          # A web copy publishes no port (the proxy is the only one that does)
+          # and is not the database. Stopping the proxy or postgres would prove
+          # something else entirely.
+          victim=$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' \
+                   | awk -F'\t' '$2 !~ /postgres/ && $3 == "" {print $1; exit}')
+          victim="${victim:-$(docker ps --format '{{.Names}}' | head -1)}"
           [ -n "$victim" ] || { echo "::error::nothing is running to break"; exit 1; }
           echo "stopping $victim behind Terraform's back"
           docker stop "$victim" >/dev/null
