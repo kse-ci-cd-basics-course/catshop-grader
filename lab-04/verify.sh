@@ -294,18 +294,7 @@ check_remote_state() {
     bad "state:read" "no .tf files under $TFDIR/"
     return
   fi
-  # `backend "local"` matched the old check and is exactly the thing the lesson
-  # is against, so the two cases are separated.
-  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"local\"', body_of('terraform')) is not None"; then
-    bad "state:not-local" "backend \"local\" keeps the state beside the configuration — on a runner that is deleted, that is the same as no state"
-    return
-  fi
-  if tf_true "re.search(r'(?m)^\\s*(cloud|backend)\\s', body_of('terraform')) is not None"; then
-    ok "state:not-local" "the state is configured to live off this machine"
-  else
-    bad "state:not-local" "no cloud or backend block — with the state beside the configuration every run starts from nothing"
-    return
-  fi
+  state_block_checks || return
   # Second plan on an unchanged world must be empty. This is the whole point of
   # keeping the state, and it cannot be faked by a configuration that works.
   tf "$TFDIR" plan -detailed-exitcode -input=false -no-color >/dev/null 2>&1
@@ -439,6 +428,69 @@ stack_text_checks() {
   return 0
 }
 
+# ── the state block ──────────────────────────────────────────────────────────
+#
+# Section 2 is "the state is the point", so this is read closely and every
+# failure names the line to change. Until 2026-12-08 the lab asked for an empty
+# `cloud {}` and HCP Terraform; incident qne2h4f7 stopped a free-tier student
+# creating an organization, so the course runs its own http backend instead.
+#
+# Returns non-zero when the block is absent or local, so callers can stop.
+state_block_checks() {
+  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"local\"', body_of('terraform')) is not None"; then
+    bad "state:not-local" "backend \"local\" keeps the state beside the configuration — on a runner that is deleted, that is the same as no state"
+    return 1
+  fi
+  # A student working from a handout older than 2026-12-08 will have this, and
+  # it now fails at `init` with a message about a token rather than about the
+  # lab. Say so here, where it is cheap to read.
+  if tf_true "re.search(r'(?m)^\\s*cloud\\s*\\{', body_of('terraform')) is not None"; then
+    bad "state:http" "a \`cloud {}\` block asks for HCP Terraform, which this course no longer uses — the handout now asks for backend \"http\". See lab-04/ASSIGNMENT.md section 2"
+    return 1
+  fi
+  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"http\"', body_of('terraform')) is not None"; then
+    ok "state:http" "backend \"http\" is declared, so the state outlives the runner"
+  else
+    bad "state:http" "backend.tf must declare backend \"http\" with your own address — no block at all means every run starts from nothing"
+    return 1
+  fi
+  ok "state:not-local" "the state is configured to live off this machine"
+
+  # The one that silently costs nothing and then costs everything: without
+  # lock_address the http backend does no locking at all — no warning, no
+  # error, and two runs can write the same state.
+  if tf_true "re.search(r'(?m)^\\s*lock_address\\s*=', body_of('terraform')) is not None"; then
+    ok "state:lock" "lock_address is set, so a second run waits instead of overwriting"
+  else
+    bad "state:lock" "no lock_address — the http backend then locks nothing, silently, and two applies can write the same state. Add lock_address and unlock_address"
+  fi
+
+  # The backend defaults to the LOCK and UNLOCK verbs; the course backend
+  # speaks POST and DELETE, so these two lines are the difference between a
+  # working lock and a 405.
+  if tf_true "re.search(r'(?m)^\\s*lock_method\\s*=\\s*\"POST\"', body_of('terraform')) is not None and re.search(r'(?m)^\\s*unlock_method\\s*=\\s*\"DELETE\"', body_of('terraform')) is not None"; then
+    ok "state:verbs" "lock_method POST and unlock_method DELETE, as the backend requires"
+  else
+    bad "state:verbs" "set lock_method = \"POST\" and unlock_method = \"DELETE\" — the defaults are the LOCK and UNLOCK verbs, which this backend answers 405 to"
+  fi
+
+  if tf_true "re.search(r'(?m)^\\s*address\\s*=\\s*\"https://[^\"]+/tfstate/[^/\"]+/[^/\"]+\"', body_of('terraform')) is not None"; then
+    ok "state:address" "the address names a state of your own under /tfstate/<login>/"
+  else
+    bad "state:address" "address must be https://<host>/tfstate/<your-github-login>/<state-name> over https"
+  fi
+
+  # A credential in the backend block is the committed-token case the handout
+  # scores zero for, and it is an easy mistake because other backends do take
+  # one.
+  if tf_true "re.search(r'(?m)^\\s*(password|username)\\s*=', body_of('terraform')) is not None"; then
+    bad "state:no-token" "a username or password in backend.tf is a committed credential — the token is minted per run and arrives as TF_HTTP_PASSWORD"
+  else
+    ok "state:no-token" "no credential in the backend block; the token is minted per run"
+  fi
+  return 0
+}
+
 # ── section: config ──────────────────────────────────────────────────────────
 #
 # The text, and only the text. No apply, no server, no state.
@@ -446,13 +498,7 @@ section_config() {
   sect "section config — what the files say"
   stack_text_checks || return
   if ! read_tf "$TFDIR"; then return; fi
-  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"local\"', body_of('terraform')) is not None"; then
-    bad "state:not-local" "backend \"local\" keeps the state beside the configuration — on a runner that is deleted, that is the same as no state"
-  elif tf_true "re.search(r'(?m)^\\s*cloud\\s*\\{', body_of('terraform')) is not None"; then
-    ok "state:cloud" "a cloud block is declared, so the state outlives the runner"
-  else
-    bad "state:cloud" "backend.tf must declare an empty cloud block, so the organization and workspace come from the environment"
-  fi
+  state_block_checks || true
 }
 
 section_stack() {
