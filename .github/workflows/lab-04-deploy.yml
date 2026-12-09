@@ -80,6 +80,17 @@ on:
         required: false
         type: boolean
         default: false
+      reset:
+        description: >-
+          Remove everything in your space before applying. For one case only:
+          you deployed lab 4 before 9 December 2026, when the state lived in
+          HCP, so your containers exist and your new state has never heard of
+          them. Terraform then tries to create a network that is already there
+          and stops. This clears the space so the first apply starts from
+          nothing.
+        required: false
+        type: boolean
+        default: false
       drift_check:
         description: "Break a replica behind Terraform's back and prove the plan notices"
         required: false
@@ -260,6 +271,7 @@ jobs:
           code=$(curl -sS -o /tmp/state.head -w '%{http_code}' \
                   -u "oidc:$TF_HTTP_PASSWORD" "$ADDR" || echo 000)
           why=$(jq -r '.error // empty' /tmp/state.head 2>/dev/null || true)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
           case "$code" in
             200) echo "state exists at $ADDR" ;;
             404) echo "no state yet at $ADDR — the first apply will write it" ;;
@@ -279,6 +291,42 @@ jobs:
               echo "::error title=The state backend answered $code::${why:-no message}"
               exit 1 ;;
           esac
+
+      # ── the 2026-12-08 migration, and the one error it causes ────────────
+      # State moved off HCP, so a student who had already applied has a running
+      # stack and an empty state. Terraform's first act is to create the
+      # network, the daemon says it already exists, and the message names
+      # neither the cause nor the cure:
+      #
+      #   Error: Unable to create network: Error response from daemon:
+      #   network with name catshop-net already exists
+      #
+      # Resource names belong to the student, so nothing here matches on one:
+      # the test is "the state knows of nothing and the engine has something".
+      - id: orphans
+        name: is there a stack your state has never heard of?
+        env:
+          DOCKER_HOST: ${{ steps.cert.outputs.docker_host }}
+          HAVE_STATE: ${{ steps.preflight.outputs.code }}
+        run: |
+          set -uo pipefail
+          nets=$(docker network ls --format '{{.Name}}' 2>/dev/null \
+                 | grep -vxE 'bridge|host|none' | wc -l | tr -d ' ')
+          cons=$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')
+          echo "engine has $nets of its own networks and $cons containers"
+          echo "nets=$nets cons=$cons" >> "$GITHUB_OUTPUT"
+
+      - name: clear the space, because you asked
+        if: inputs.reset
+        env:
+          DOCKER_HOST: ${{ steps.cert.outputs.docker_host }}
+        run: |
+          set -uo pipefail
+          echo "removing everything in this space before the apply"
+          ids=$(docker ps -aq) && [ -n "$ids" ] && docker rm -f $ids || true
+          docker network prune -f || true
+          docker volume prune -f || true
+          echo "containers left: $(docker ps -aq | wc -l | tr -d ' ')"
 
       - name: terraform init
         run: terraform init -no-color
@@ -301,6 +349,29 @@ jobs:
             2) echo "::notice::changes pending" ;;
             *) echo "::error::plan failed"; exit 1 ;;
           esac
+
+      # A plan that proposes to create everything, against a space that already
+      # has containers, is the migration case and not a working configuration.
+      # Said here, where the cure fits in the message.
+      - name: the orphaned-stack check
+        if: steps.mode.outputs.mode == 'apply' && !inputs.reset
+        env:
+          CONS: ${{ steps.orphans.outputs.cons }}
+          CODE: ${{ steps.preflight.outputs.code }}
+        run: |
+          set -uo pipefail
+          empty=no
+          if [ "$CODE" = 404 ]; then
+            empty=yes
+          else
+            n=$(terraform state list 2>/dev/null | wc -l | tr -d ' ')
+            [ "${n:-0}" = 0 ] && empty=yes
+          fi
+          if [ "$empty" = yes ] && [ "${CONS:-0}" != 0 ]; then
+            echo "::error title=Your space has a stack your state does not know about::Your space holds $CONS container(s), and the state this run reads is empty. Until 8 December the state lived in HCP Terraform; it now lives on the course server, so a stack you applied before then is invisible to it and the apply will fail on a network that already exists. Fix it once: Actions - lab 4 - Run workflow, tick 'reset', and run it. That clears the space so the first apply starts from nothing. You lose nothing you cannot re-apply."
+            exit 1
+          fi
+          echo "state and space agree"
 
       - name: terraform apply
         if: steps.mode.outputs.mode == 'apply' && steps.plan.outputs.exitcode == '2'
