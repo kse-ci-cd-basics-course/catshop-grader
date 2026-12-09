@@ -79,6 +79,36 @@ on:
         required: false
         type: string
         default: ""
+      state_address:
+        description: >-
+          The full state URL, used verbatim when set. An override for callers
+          that are not a student: the course's own fixtures, and the examples.
+          Students leave it empty, because the login in the address has to come
+          out of the token rather than out of a file — a login typed by hand is
+          a 403 with no way to debug it.
+        required: false
+        type: string
+        default: ""
+      tf_http_username:
+        description: >-
+          The basic-auth username the `http` backend sends. The server throws it
+          away — Basic has a field for one and the credential is entirely the
+          password — so this is a readable label, not a secret. Passed
+          explicitly so the caller can see that the backend takes two halves and
+          which half matters.
+        required: false
+        type: string
+        default: "oidc"
+      state_audience:
+        description: >-
+          The `aud` claim to mint the state token with. Deliberately NOT the
+          signer's `catshop-vps`: a token good for the state backend cannot be
+          replayed at the signer for an SSH certificate, and the reverse. This is
+          an input because the audience IS the authorisation boundary, and a
+          boundary worth teaching is a boundary worth seeing in the caller.
+        required: false
+        type: string
+        default: "catshop-tfstate"
       probe:
         description: "After an apply, check the public URL actually answers"
         required: false
@@ -120,6 +150,29 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      # The other half of the credential, and the one half that cannot be an
+      # `inputs:` entry.
+      #
+      # Two reasons, and both are worth saying out loud because "why is this one
+      # different" is the question a student should ask here:
+      #
+      #   1. `inputs:` values are not masked. A token in an input appears in the
+      #      run's parameters, in the API, and in the log of every job that
+      #      reads it. `secrets:` values are registered with the runner's masker
+      #      before any step runs.
+      #   2. An OIDC token can only be minted inside the job that uses it.
+      #      ACTIONS_ID_TOKEN_REQUEST_URL exists per job; a token handed between
+      #      jobs would have to travel through a job output, and job outputs are
+      #      not masked either. So for students this stays empty and the mint
+      #      step below does the work.
+      #
+      # Set it when the caller genuinely holds a static credential — a different
+      # backend, a self-hosted test, a fixture with a long-lived token. Then no
+      # token is minted and `state_audience` is unused.
+      tf_http_password:
+        description: "A pre-existing state credential. Empty means: mint one per run."
+        required: false
     outputs:
       url:
         description: "Where the stack answers from the outside"
@@ -223,31 +276,81 @@ jobs:
       # the state backend cannot be replayed at the signer to get an SSH
       # certificate, and the reverse. Minted AFTER the slot queue, because it is
       # only valid for an hour from issue and queueing can take fifteen minutes.
+      # Everything the backend is configured with arrives here as an input, so
+      # the caller's file is a complete description of where state lives and
+      # what authorises the write. Nothing about the backend is decided in this
+      # file except the defaults.
+      #
+      #   address   <- state_address, or state_base + the login in the token
+      #   username  <- tf_http_username        (a label; the server drops it)
+      #   password  <- secrets.tf_http_password, or minted at state_audience
+      #
+      # The address is computed from the TOKEN's login rather than taken from
+      # the caller on purpose. It is the one piece a student must not supply:
+      # typing a login produces a 403 that Terraform reports as "invalid auth",
+      # which sends them debugging a token that was never wrong.
       - id: state
-        name: mint the state credential
+        name: resolve the state address and credential
         working-directory: .
         env:
           BASE: ${{ inputs.state_base || inputs.signer }}
+          EXPLICIT: ${{ inputs.state_address }}
           LOGIN: ${{ steps.cert.outputs.login }}
           NAME: ${{ inputs.state_name }}
           STACK_PATH: ${{ inputs.path }}
+          TF_USER: ${{ inputs.tf_http_username }}
+          AUD: ${{ inputs.state_audience }}
+          GIVEN: ${{ secrets.tf_http_password }}
         run: |
           set -euo pipefail
+
           # Empty means "name it after the folder". basename, not the whole
           # path, so the course's own fixtures under fixtures/.../lab-04 resolve
           # to the same state a student's lab-04 does.
           [ -n "$NAME" ] || NAME=$(basename "$STACK_PATH")
-          tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=catshop-tfstate" | jq -r .value)
-          if [ -z "$tok" ] || [ "$tok" = null ]; then
-            echo "::error title=No OIDC token::The workflow needs 'permissions: id-token: write'. Without it GitHub mints nothing and there is no way to prove who this run is."
-            exit 1
+          ADDR="${EXPLICIT:-$BASE/tfstate/$LOGIN/$NAME}"
+
+          if [ -n "$GIVEN" ]; then
+            # A caller that holds a real credential. Nothing is minted and the
+            # audience is unused. Already masked by being a secret, but the
+            # masker is cheap and this file should not rely on that.
+            echo "::add-mask::$GIVEN"
+            tok="$GIVEN"
+            echo "credential: supplied by the caller"
+          else
+            tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -r .value)
+            if [ -z "$tok" ] || [ "$tok" = null ]; then
+              echo "::error title=No OIDC token::The workflow needs 'permissions: id-token: write'. Without it GitHub mints nothing and there is no way to prove who this run is."
+              exit 1
+            fi
+            echo "::add-mask::$tok"
+            echo "credential: minted this run, audience $AUD"
           fi
-          echo "::add-mask::$tok"
-          echo "TF_HTTP_USERNAME=oidc" >> "$GITHUB_ENV"
-          echo "TF_HTTP_PASSWORD=$tok" >> "$GITHUB_ENV"
-          echo "address=$BASE/tfstate/$LOGIN/$NAME" >> "$GITHUB_OUTPUT"
-          echo "state: \`$BASE/tfstate/$LOGIN/$NAME\`" >> "$GITHUB_STEP_SUMMARY"
+
+          # The username must not be empty: the backend sends `user:pass` and an
+          # empty user makes a header the server reads as malformed rather than
+          # as unauthenticated, which is a 400 instead of a 401.
+          [ -n "$TF_USER" ] || { echo "::error title=tf_http_username is empty::Basic auth has two fields and the backend sends both. Pass a label - 'oidc' is the course default."; exit 1; }
+
+          echo "TF_HTTP_USERNAME=$TF_USER" >> "$GITHUB_ENV"
+          echo "TF_HTTP_PASSWORD=$tok"     >> "$GITHUB_ENV"
+          echo "address=$ADDR"             >> "$GITHUB_OUTPUT"
+          echo "lock_address=$ADDR/lock"   >> "$GITHUB_OUTPUT"
+          echo "username=$TF_USER"         >> "$GITHUB_OUTPUT"
+          {
+            echo "state: \`$ADDR\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| address | \`$ADDR\` |"
+            echo "| username | \`$TF_USER\` — sent, then discarded by the server |"
+            if [ -n "$GIVEN" ]; then
+              echo "| password | supplied by the caller |"
+            else
+              echo "| password | this run's OIDC token, \`aud=$AUD\` |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: generate the backend block
         if: inputs.write_backend
@@ -286,10 +389,13 @@ jobs:
         id: preflight
         env:
           ADDR: ${{ steps.state.outputs.address }}
+          TF_USER: ${{ steps.state.outputs.username }}
         run: |
           set -uo pipefail
+          # Same two halves the backend will send, so a failure here is the
+          # failure Terraform would have had, with the body still attached.
           code=$(curl -sS -o /tmp/state.head -w '%{http_code}' \
-                  -u "oidc:$TF_HTTP_PASSWORD" "$ADDR" || echo 000)
+                  -u "$TF_USER:$TF_HTTP_PASSWORD" "$ADDR" || echo 000)
           why=$(jq -r '.error // empty' /tmp/state.head 2>/dev/null || true)
           echo "code=$code" >> "$GITHUB_OUTPUT"
           case "$code" in
@@ -362,12 +468,17 @@ jobs:
       - name: terraform init
         env:
           ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
         run: |
           set -euo pipefail
+          # Three addresses, and no credential on the command line. -backend-config
+          # values are written to .terraform/terraform.tfstate on the runner and
+          # echoed by TF_LOG=debug; the username and password travel in the
+          # environment instead, which is also where the backend looks for them.
           terraform init -no-color -reconfigure \
             -backend-config="address=$ADDR" \
-            -backend-config="lock_address=$ADDR/lock" \
-            -backend-config="unlock_address=$ADDR/lock"
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
 
       - name: terraform validate
         run: terraform validate -no-color
