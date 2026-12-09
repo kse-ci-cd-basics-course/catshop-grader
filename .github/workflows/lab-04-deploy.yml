@@ -7,18 +7,22 @@
 #   jobs:
 #     deploy:
 #       uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/lab-04-deploy.yml@v1
-#       with:
-#         hcp_org: ${{ vars.TF_CLOUD_ORGANIZATION }}
-#       secrets:
-#         TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
 #
-# That is the whole student-facing surface. Everything that is the same for
-# everyone lives here: proving who they are to the server, queueing for a
-# deployment slot, pointing Docker at their own space, binding to loopback,
-# knowing their public URL, plan on a pull request and apply on main.
+# That is the whole student-facing surface — no inputs, no secrets, nothing to
+# sign up for. Everything that is the same for everyone lives here: proving who
+# they are to the server, queueing for a deployment slot, pointing Docker at
+# their own space, binding to loopback, knowing their public URL, minting the
+# state credential, plan on a pull request and apply on main.
 #
 # What stays in the student's repository, because it is the lab: the Terraform
-# itself, and the `cloud {}` block that says their state is not on the runner.
+# itself, and the `backend "http"` block that says their state is not on the
+# runner.
+#
+# State lives on the course server, at /tfstate/<login>/<name>, authorised by
+# the same OIDC token the certificate comes from under a different audience.
+# Before 2026-12-08 this was HCP Terraform; incident qne2h4f7 stopped a
+# free-tier student creating an organization, so the course runs its own. See
+# TFSTATE-PLAN.md.
 name: lab-04-deploy
 
 on:
@@ -36,21 +40,26 @@ on:
         default: "lab-04"
       mode:
         description: >-
-          plan, apply, or auto. auto plans on a pull request and applies on a
-          push to the default branch, which is the shape the lecture teaches.
+          plan, apply, or auto. auto plans on a pull request, applies on a push
+          to the default branch, and applies on a manual run from any branch —
+          which is the shape the lecture teaches, plus the escape hatch for
+          rebuilding a reaped space or trying a branch for real.
         required: false
         type: string
         default: "auto"
-      hcp_org:
-        description: "Your HCP Terraform organization"
-        required: false
-        type: string
-        default: ""
-      hcp_workspace:
-        description: "Your HCP Terraform workspace"
+      state_name:
+        description: >-
+          The state this run uses, under /tfstate/<your-login>/. One state per
+          environment is the habit the course teaches, so lab 5 asks for three
+          of these and this lab asks for one.
         required: false
         type: string
         default: "lab-04"
+      state_base:
+        description: "Base URL of the state backend; normally the same host as the signer"
+        required: false
+        type: string
+        default: ""
       probe:
         description: "After an apply, check the public URL actually answers"
         required: false
@@ -65,17 +74,9 @@ on:
         default: 2
       write_backend:
         description: >-
-          Generate the `cloud {}` block instead of expecting one in the
+          Generate the `backend "http"` block instead of expecting one in the
           repository. The course harness uses this; students declare their own,
-          because configuring remote state is part of the lab.
-        required: false
-        type: boolean
-        default: false
-      ensure_workspace:
-        description: >-
-          Create the HCP workspace in Local execution mode if it is missing.
-          Students do this once in the UI, which is where the execution-mode
-          setting is worth meeting.
+          because configuring remote state is the point of section 2.
         required: false
         type: boolean
         default: false
@@ -89,10 +90,6 @@ on:
         required: false
         type: boolean
         default: false
-    secrets:
-      TF_API_TOKEN:
-        description: "Your HCP Terraform user token"
-        required: false
     outputs:
       url:
         description: "Where the stack answers from the outside"
@@ -128,12 +125,9 @@ jobs:
       TF_CLI_ARGS_plan: "-parallelism=4"
       TF_CLI_ARGS_apply: "-parallelism=4"
       TF_CLI_ARGS_destroy: "-parallelism=4"
-      # An empty `cloud {}` block takes its organization and workspace from the
-      # environment. That is what lets one configuration serve every student
-      # without anyone editing a name into a file.
-      TF_CLOUD_ORGANIZATION: ${{ inputs.hcp_org }}
-      TF_WORKSPACE: ${{ inputs.hcp_workspace }}
-      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+      # TF_HTTP_USERNAME and TF_HTTP_PASSWORD are set by the mint step below,
+      # not here: the password is a token with a lifetime, and minting it before
+      # the slot queue would spend that lifetime waiting.
 
     steps:
       - uses: actions/checkout@v4
@@ -151,16 +145,37 @@ jobs:
           set -euo pipefail
           want="${{ inputs.mode }}"
           if [ "$want" = auto ]; then
-            if [ "${{ github.event_name }}" = pull_request ]; then
-              want=plan
-            elif [ "${{ github.ref_name }}" = "${{ github.event.repository.default_branch }}" ]; then
-              want=apply
-            else
-              want=plan
-            fi
+            case "${{ github.event_name }}" in
+              pull_request)
+                # Never apply from a pull request. The plan is the thing you
+                # read before it happens, and that is the shape lecture 6 argued
+                # for.
+                want=plan ;;
+              workflow_dispatch)
+                # A hand-started run is a deliberate act, from whatever branch
+                # the person chose in the dropdown, so it applies. This is how a
+                # space gets rebuilt after the 48-hour reaper has collected it,
+                # and how work on a branch gets tried for real — a plan cannot
+                # tell you whether nginx actually routes.
+                want=apply ;;
+              *)
+                if [ "${{ github.ref_name }}" = "${{ github.event.repository.default_branch }}" ]; then
+                  want=apply
+                else
+                  want=plan
+                fi ;;
+            esac
           fi
           echo "mode=$want" >> "$GITHUB_OUTPUT"
-          echo "this run will **$want**" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "this run will **$want**, from \`${{ github.ref_name }}\`"
+            if [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ] && [ "$want" = apply ]; then
+              echo
+              echo "> Applying from a branch. There is one space and one state per student, so"
+              echo "> this replaces whatever \`main\` last deployed. The lock is what stops two"
+              echo "> runs doing it at once — if another run holds it, this one says so and stops."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # ── the only credential in the whole lab ─────────────────────────────
       # No key, no password, no secret for the server. The run's own OIDC token
@@ -173,42 +188,97 @@ jobs:
           signer: ${{ inputs.signer }}
 
       # ── state ────────────────────────────────────────────────────────────
-      - name: create the HCP workspace if it is missing
-        if: inputs.ensure_workspace && inputs.hcp_org != ''
+      # The second credential, and the second thing minted rather than stored.
+      # A DIFFERENT audience from the certificate's on purpose: a token good for
+      # the state backend cannot be replayed at the signer to get an SSH
+      # certificate, and the reverse. Minted AFTER the slot queue, because it is
+      # only valid for an hour from issue and queueing can take fifteen minutes.
+      - id: state
+        name: mint the state credential
         working-directory: .
         env:
-          ORG: ${{ inputs.hcp_org }}
-          WS: ${{ inputs.hcp_workspace }}
-          TOK: ${{ secrets.TF_API_TOKEN }}
+          BASE: ${{ inputs.state_base || inputs.signer }}
+          LOGIN: ${{ steps.cert.outputs.login }}
+          NAME: ${{ inputs.state_name }}
         run: |
           set -euo pipefail
-          api=https://app.terraform.io/api/v2
-          hdr=(-H "Authorization: Bearer $TOK" -H "Content-Type: application/vnd.api+json")
-          code=$(curl -sS -o /tmp/ws.json -w '%{http_code}' "${hdr[@]}" \
-            -d "{\"data\":{\"type\":\"workspaces\",\"attributes\":{\"name\":\"$WS\",\"execution-mode\":\"local\"}}}" \
-            "$api/organizations/$ORG/workspaces")
-          case "$code" in
-            201) echo "created workspace $WS" ;;
-            422) echo "workspace $WS already exists" ;;
-            *)   echo "::error::HCP answered $code"; cat /tmp/ws.json; exit 1 ;;
-          esac
-          # Execution mode must be Local: the plan has to run on this runner,
-          # because the Docker endpoint is only reachable through this run's
-          # certificate. A remote HCP runner has neither the route nor the key.
-          code=$(curl -sS -o /tmp/ws.json -w '%{http_code}' -X PATCH "${hdr[@]}" \
-            -d '{"data":{"type":"workspaces","attributes":{"execution-mode":"local"}}}' \
-            "$api/organizations/$ORG/workspaces/$WS")
-          [ "$code" = 200 ] || { echo "::error::could not set execution mode: $code"; cat /tmp/ws.json; exit 1; }
+          tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=catshop-tfstate" | jq -r .value)
+          if [ -z "$tok" ] || [ "$tok" = null ]; then
+            echo "::error title=No OIDC token::The workflow needs 'permissions: id-token: write'. Without it GitHub mints nothing and there is no way to prove who this run is."
+            exit 1
+          fi
+          echo "::add-mask::$tok"
+          echo "TF_HTTP_USERNAME=oidc" >> "$GITHUB_ENV"
+          echo "TF_HTTP_PASSWORD=$tok" >> "$GITHUB_ENV"
+          echo "address=$BASE/tfstate/$LOGIN/$NAME" >> "$GITHUB_OUTPUT"
+          echo "state: \`$BASE/tfstate/$LOGIN/$NAME\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: generate the backend block
         if: inputs.write_backend
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
         run: |
           set -euo pipefail
-          cat > backend.tf <<'EOF'
+          # lock_method and unlock_method are NOT decoration: the http backend
+          # defaults to the LOCK and UNLOCK verbs, which plenty of proxies
+          # refuse, and the course backend speaks POST and DELETE.
+          cat > backend.tf <<EOF
           terraform {
-            cloud {}
+            backend "http" {
+              address        = "$ADDR"
+              lock_address   = "$ADDR/lock"
+              unlock_address = "$ADDR/lock"
+              lock_method    = "POST"
+              unlock_method  = "DELETE"
+              retry_wait_min = 5
+            }
           }
           EOF
+
+      # ── say what went wrong, because Terraform will not ──────────────────
+      # Measured 2026-12-08 with Terraform 1.9.8 and 1.17.2: the http backend
+      # DISCARDS the response body when it fails to read state. Every failure
+      # becomes one of four useless lines —
+      #
+      #   401 -> "HTTP remote state endpoint requires auth"
+      #   403 -> "HTTP remote state endpoint invalid auth"
+      #   4xx -> "Unexpected HTTP response code 422"
+      #   5xx -> "giving up after 3 attempt(s)"
+      #
+      # so a student who typed a classmate's login in `address` is told their
+      # auth is invalid, which sends them hunting through a token that is fine.
+      # The backend answers with a sentence that names the actual problem; this
+      # step is the only place it can be read. The lock endpoint is the one
+      # exception — Terraform does parse that 409 and prints who holds it.
+      - name: check the state address before Terraform hides the reason
+        id: preflight
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+        run: |
+          set -uo pipefail
+          code=$(curl -sS -o /tmp/state.head -w '%{http_code}' \
+                  -u "oidc:$TF_HTTP_PASSWORD" "$ADDR" || echo 000)
+          why=$(jq -r '.error // empty' /tmp/state.head 2>/dev/null || true)
+          case "$code" in
+            200) echo "state exists at $ADDR" ;;
+            404) echo "no state yet at $ADDR — the first apply will write it" ;;
+            401|403)
+              echo "::error title=The state backend refused this run::${why:-$code}"
+              echo "Terraform will report this as \"invalid auth\" and that is not what is wrong."
+              echo "The address in your backend.tf must carry YOUR GitHub login:"
+              echo "    $ADDR"
+              exit 1 ;;
+            503)
+              echo "::error title=Your space is not ready::${why:-$code} — re-run this job in a few minutes."
+              exit 1 ;;
+            000)
+              echo "::error title=The course server did not answer::$ADDR is unreachable. This is not a problem with your code; tell the instructor."
+              exit 1 ;;
+            *)
+              echo "::error title=The state backend answered $code::${why:-no message}"
+              exit 1 ;;
+          esac
 
       - name: terraform init
         run: terraform init -no-color
@@ -340,7 +410,7 @@ jobs:
             echo "|---|---|"
             echo "| your space | \`${{ steps.cert.outputs.user }}\` |"
             echo "| your URL | ${{ steps.cert.outputs.url }} |"
-            echo "| state | \`${{ inputs.hcp_org }}/${{ inputs.hcp_workspace }}\` |"
+            echo "| state | \`${{ steps.state.outputs.address }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: destroy

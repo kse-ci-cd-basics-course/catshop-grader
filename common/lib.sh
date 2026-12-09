@@ -100,11 +100,25 @@ run_image() {
 # Compose then starts whatever it depends on and nothing else, so asking for the
 # app alone is a behavioural test of the dependency graph: if the student never
 # declared one, the database simply does not come up.
+# ensure_env — give Compose the variables before ANYTHING reads the file.
+#
+# `.env` is not committed, so a clean checkout has none, and a student who writes
+# the safer `${POSTGRES_PASSWORD:?set it in .env}` then fails `compose config`
+# rather than the student who hardcodes a default. This ran inside run_stack
+# until 2026-12-08, which was after the compose file had already been parsed, so
+# fail-fast configuration cost marks. Called by every function that shells out to
+# compose, and safe to call twice.
+ensure_env() {
+  [ -f .env ] && return 0
+  cp .env.example .env 2>/dev/null \
+    && warn "run:env" "no .env — copied .env.example for this run"
+  return 0
+}
+
 run_stack() {
   local target="${1:-}"
   sect "build and start the stack"
-  [ -f .env ] || { cp .env.example .env 2>/dev/null \
-    && warn "run:env" "no .env — copied .env.example for this run"; }
+  ensure_env
 
   if ! docker compose -f "$COMPOSE" build >/tmp/cb.$$ 2>&1; then
     bad "stack:build" "compose build failed"; tail -15 /tmp/cb.$$ >&2; return 1
@@ -132,6 +146,7 @@ check_compose_shape() {
   # a missing file is reported by the section's own need_file call; reporting it
   # here too would duplicate the check id and double-count the failure
   [ -f "$COMPOSE" ] || return
+  ensure_env
   docker compose -f "$COMPOSE" config -q >/dev/null 2>&1 \
     && ok "compose:valid" "$COMPOSE parses" \
     || bad "compose:valid" "$COMPOSE does not parse"

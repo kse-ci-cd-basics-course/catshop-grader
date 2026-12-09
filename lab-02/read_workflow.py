@@ -47,4 +47,12 @@ print("PUSHES", ",".join(pushes))
 print("GATED", "yes" if gated else "no")
 print("GHCR", "yes" if "ghcr.io" in text else "no")
 print("LATEST", "yes" if ":latest" in text or "latest" in str(doc.get("tags", "")) else "no")
-print("REVISION", "yes" if "org.opencontainers.image.revision" in text else "no")
+# docker/metadata-action emits org.opencontainers.image.revision itself, so a workflow that
+# feeds `labels: ${{ steps.<id>.outputs.labels }}` really does label the image even though the
+# string never appears in the file. Reading the YAML literally called that a miss and cost
+# marks for using the action the docs recommend. Checked against the published image on
+# 2026-12-08: the label is there. Found while reviewing lab 2.
+revision = "org.opencontainers.image.revision" in text
+if not revision and "docker/metadata-action" in text:
+    revision = "outputs.labels" in text.replace(" ", "")
+print("REVISION", "yes" if revision else "no")
