@@ -251,19 +251,15 @@ jobs:
 
       - name: generate the backend block
         if: inputs.write_backend
-        env:
-          ADDR: ${{ steps.state.outputs.address }}
         run: |
           set -euo pipefail
-          # lock_method and unlock_method are NOT decoration: the http backend
-          # defaults to the LOCK and UNLOCK verbs, which plenty of proxies
-          # refuse, and the course backend speaks POST and DELETE.
-          cat > backend.tf <<EOF
+          # No address: init supplies it. lock_method and unlock_method are NOT
+          # decoration — the http backend defaults to the LOCK and UNLOCK verbs,
+          # which plenty of proxies refuse, and this backend speaks POST and
+          # DELETE.
+          cat > backend.tf <<'EOF'
           terraform {
             backend "http" {
-              address        = "$ADDR"
-              lock_address   = "$ADDR/lock"
-              unlock_address = "$ADDR/lock"
               lock_method    = "POST"
               unlock_method  = "DELETE"
               retry_wait_min = 5
@@ -352,8 +348,26 @@ jobs:
           docker volume prune -f || true
           echo "containers left: $(docker ps -aq | wc -l | tr -d ' ')"
 
+      # ── the address comes from here, not from their file ─────────────────
+      # Partial backend configuration. The student's backend.tf declares
+      # `backend "http"` and the two methods; the three addresses are supplied
+      # at init, computed from the login in their token and the state name this
+      # call asked for.
+      #
+      # Why not let them hardcode it: a file with their login in it cannot be
+      # the same file in lab 5, which needs one configuration to serve three
+      # environments, and a login typed by hand is a 403 they cannot debug.
+      # -reconfigure, because a second run in the same checkout would otherwise
+      # be asked whether to migrate state between two identical backends.
       - name: terraform init
-        run: terraform init -no-color
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+        run: |
+          set -euo pipefail
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$ADDR/lock" \
+            -backend-config="unlock_address=$ADDR/lock"
 
       - name: terraform validate
         run: terraform validate -no-color
