@@ -295,7 +295,9 @@ section_cache() {
   [ -n "$wfs" ] || { bad "cache:file" "no workflow under .github/workflows/"; return; }
   text=$(cat $wfs)
 
-  if grep -qE 'actions/cache@|cache: *(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
+  # The value may be quoted -- `cache: "pip"` is the same setting as `cache: pip`.
+  # Yoklyrky filed this as catshop-grader#9.
+  if grep -qE 'actions/cache@|cache: *['"'"'"]?(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
     ok "cache:deps" "a dependency cache is configured"
   else
     bad "cache:deps" "no actions/cache and no setup-* cache: key — the packages download on every run"
@@ -303,7 +305,7 @@ section_cache() {
 
   if grep -q 'hashFiles(' <<<"$text"; then
     ok "cache:key" "the key contains hashFiles()"
-  elif grep -qE 'cache: *(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
+  elif grep -qE 'cache: *['"'"'"]?(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
     ok "cache:key" "a setup-* action, which keys on the lockfile for you"
   else
     bad "cache:key" "a key with no hashFiles() never changes, so the cache is never refreshed"
@@ -311,7 +313,7 @@ section_cache() {
 
   if grep -q 'restore-keys' <<<"$text"; then
     ok "cache:prefix" "restore-keys gives a prefix fallback, so a changed lockfile still starts warm"
-  elif grep -qE 'cache: *(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
+  elif grep -qE 'cache: *['"'"'"]?(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
     warn "cache:prefix" "setup-* manages its own fallback; write your own key once to see the prefix work"
   else
     bad "cache:prefix" "no restore-keys — one changed dependency throws the whole cache away"
