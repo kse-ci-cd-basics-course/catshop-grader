@@ -469,7 +469,7 @@ PY
   if [ "$cold" -gt 0 ] && [ $(( (cold - warm) * 100 / cold )) -ge 20 ]; then
     ok "cache:runs" "the runs themselves say ${cold}s cold against ${warm}s warm"
   else
-    bad "cache:runs" "the pasted runs took ${cold}s and ${warm}s — that is not a cache working, whatever CACHE.md says"
+    bad "cache:runs" "the pasted runs took ${cold}s and ${warm}s, $(( (cold - warm) * 100 / cold ))% apart — the bar is 20%, and these two do not clear it"
   fi
 }
 
