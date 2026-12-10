@@ -173,8 +173,15 @@ section_reuse() {
     bad "reuse:outputs" "outputs are declared but the caller never reads one"
   fi
 
+  # The QA stage is a BONUS in ASSIGNMENT.md, and section 1 does not ask for it.
+  # These two checks used to fail, which made a required section red over a
+  # bonus deliverable: a student who skipped the bonus lost correctness marks,
+  # and a student who attempted it badly lost them too. They report here and
+  # cost nothing; the `qa` bonus section carries the same two as real checks,
+  # where failing is free.
   sect "the QA suite is the second one"
-  local qa_in_called=no
+  local qa_in_called=no qa_anywhere=no
+  grep -q '^QA ' <<<"$WFR" && qa_anywhere=yes
   while read -r _ site; do
     local f="${site%%:*}"
     grep -q "^CALLED $f\$" <<<"$WFR" && qa_in_called=yes
@@ -182,13 +189,19 @@ section_reuse() {
 
   if [ "$qa_in_called" = yes ]; then
     ok "reuse:qa-called" "the QA suite runs inside a reusable workflow"
+  elif [ "$qa_anywhere" = no ]; then
+    warn "reuse:qa-called" "nothing here runs the QA suite — that stage is a bonus, so this costs nothing"
   else
-    bad "reuse:qa-called" "the QA suite is not a reusable workflow — lab 5 calls this same file against three environments"
+    warn "reuse:qa-called" "the QA suite is not a reusable workflow — lab 5 calls this same file against three environments"
   fi
 
-  grep -q '^QAINPUT yes' <<<"$WFR" \
-    && ok  "reuse:qa-input" "the QA call is passed the image rather than knowing it" \
-    || bad "reuse:qa-input" "the QA call hardcodes what it tests — pass it in with:"
+  if grep -q '^QAINPUT yes' <<<"$WFR"; then
+    ok "reuse:qa-input" "the QA call is passed the image rather than knowing it"
+  elif [ "$qa_anywhere" = no ]; then
+    warn "reuse:qa-input" "no QA call to pass an image to — the bonus was not attempted"
+  else
+    warn "reuse:qa-input" "the QA call hardcodes what it tests — pass it in with:"
+  fi
 
   sect "steps compose into a job"
   local comp
@@ -506,6 +519,20 @@ section_qa() {
     bad "qa:job" "no job runs the QA suite — this bonus is that job"
   else
     ok "qa:job" "$(grep -c '^QA ' <<<"$WFR") job(s) run the suite"
+
+    # The shape lab 5 needs: the stage is a reusable workflow of its own, and it
+    # is handed what to test. This lived in section `reuse` until 2026-12-10,
+    # where a red one cost correctness marks for a bonus nobody had to attempt.
+    local qa_reusable=no
+    while read -r _ site; do
+      grep -q "^CALLED ${site%%:*}\$" <<<"$WFR" && qa_reusable=yes
+    done < <(grep '^QA ' <<<"$WFR")
+    [ "$qa_reusable" = yes ] \
+      && ok  "qa:reusable" "the suite runs inside a reusable workflow — lab 5 calls this same file per environment" \
+      || bad "qa:reusable" "the QA stage is not a reusable workflow of its own"
+    grep -q '^QAINPUT yes' <<<"$WFR" \
+      && ok  "qa:input" "the QA call is passed the image rather than knowing it" \
+      || bad "qa:input" "the QA call hardcodes what it tests — pass it in with:"
 
     local qa_text
     qa_text=$(qa_job_text "$WFR")
