@@ -1,0 +1,55 @@
+name: "Catshop lab 5 · verify"
+description: "Grade one section of lab 5 — the three roots and the pipeline, GitHub's own view of the environments, or the two environments as a visitor sees them — and report it as a named check."
+author: "KSE · CI/CD and Cloud Deployment"
+
+inputs:
+  section:
+    description: >-
+      Which section to grade: files | environments | live.
+      `files` judges the text and needs nothing — no server, no token, no API.
+      `environments` asks GitHub about the environments and the deployments.
+      `live` visits the two public URLs, with no certificate at all, because
+      Caddy publishes them and the grader is just a visitor.
+    required: true
+  path:
+    description: "The lab folder, relative to the repository root."
+    required: false
+    default: "lab-05"
+  base:
+    description: >-
+      The base URL to probe. Left empty it is https://grizik.tech/<repository
+      owner>, because the owner IS the path prefix the roster gave them.
+    required: false
+    default: ""
+  bonus:
+    description: "Report, never fail. A bonus section cannot cost a mark."
+    required: false
+    default: "false"
+
+outputs:
+  pass: { description: "Checks passed",  value: "${{ steps.verify.outputs.pass }}" }
+  fail: { description: "Checks failed",  value: "${{ steps.verify.outputs.fail }}" }
+  warn: { description: "Judgement calls", value: "${{ steps.verify.outputs.warn }}" }
+  score: { description: "Percentage of checks passed", value: "${{ steps.verify.outputs.score }}" }
+
+runs:
+  using: composite
+  steps:
+    - name: "Grade section ${{ inputs.section }}"
+      id: verify
+      shell: bash
+      env:
+        # The API section reads environments and deployments. GITHUB_TOKEN is
+        # enough on a public repository; on a private one the environments
+        # endpoint answers with less, which is why those checks warn rather
+        # than fail.
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+      run: |
+        bash "${{ github.action_path }}/verify.sh" \
+          --section "${{ inputs.section }}" \
+          --path "${{ inputs.path }}" \
+          --repo "${{ github.repository }}" \
+          ${{ inputs.base != '' && format('--base {0}', inputs.base) || '' }} \
+          ${{ inputs.bonus == 'true' && '--bonus' || '' }}
