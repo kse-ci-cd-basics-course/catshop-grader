@@ -1,0 +1,60 @@
+name: "Catshop lab 6 · verify"
+description: "Grade one section of lab 6 — the instrumentation and the two nginx routes, the refusal from the internet, what the course platform actually holds, or the container's own stdout — and report it as a named check."
+author: "KSE · CI/CD and Cloud Deployment"
+
+inputs:
+  section:
+    description: >-
+      files | live | platform | logs.
+      `files` reads the application and the two nginx templates. `live` checks
+      from the internet that /metrics is refused and /health is not.
+      `platform` asks the course VictoriaMetrics what arrived. `logs` reads the
+      container's stdout and needs DOCKER_HOST — so the calling job must run
+      catshop-cert first.
+    required: true
+  path:
+    description: >-
+      Where the stack lives, and it is **lab-05**: lab 6 changes what lab 5
+      deployed rather than deploying a second stack, so the application and the
+      nginx templates are lab 5's files. lab-06/ holds the documents.
+    required: false
+    default: "lab-05"
+  login:
+    description: "The GitHub login whose space and metrics to read. Defaults to the repository owner, which is also the URL prefix."
+    required: false
+    default: ""
+  base:
+    description: "Base URL to probe. Empty means https://grizik.tech/<login>."
+    required: false
+    default: ""
+  obs:
+    description: "The course platform's API base."
+    required: false
+    default: "https://grizik.tech/obs"
+  bonus:
+    description: "Report, never fail."
+    required: false
+    default: "false"
+
+outputs:
+  pass:  { description: "Checks passed",   value: "${{ steps.verify.outputs.pass }}" }
+  fail:  { description: "Checks failed",   value: "${{ steps.verify.outputs.fail }}" }
+  warn:  { description: "Judgement calls", value: "${{ steps.verify.outputs.warn }}" }
+  score: { description: "Percentage passed", value: "${{ steps.verify.outputs.score }}" }
+
+runs:
+  using: composite
+  steps:
+    - name: "Grade section ${{ inputs.section }}"
+      id: verify
+      shell: bash
+      env:
+        GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+      run: |
+        bash "${{ github.action_path }}/verify.sh" \
+          --section "${{ inputs.section }}" \
+          --path "${{ inputs.path }}" \
+          --obs "${{ inputs.obs }}" \
+          ${{ inputs.login != '' && format('--login {0}', inputs.login) || '' }} \
+          ${{ inputs.base  != '' && format('--base {0}',  inputs.base)  || '' }} \
+          ${{ inputs.bonus == 'true' && '--bonus' || '' }}
