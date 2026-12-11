@@ -1,13 +1,19 @@
 # Reusable workflow — deploy a declared stack to the course VPS.
 #
-# Lab-agnostic on purpose. Lab 4 deploys one stack with one state; lab 5 wants
-# three environments, which is three states and three calls to this file; lab 6
-# adds an observability sidecar to the same shape. Nothing here may know which
-# lab it is serving: the caller says where the Terraform lives and what the
-# state is called, and that is the whole difference between them.
+# Lab-agnostic on purpose: the caller says where the Terraform lives and what
+# the state is called, and that is the whole difference between two labs.
 #
 #   lab 4   path: lab-04                      -> state lab-04
-#   lab 5   path: lab-05  state_name: lab-05-dev | lab-05-qa | lab-05-prod
+#
+# **Lab 5 does not call this file, and the reason is worth knowing.** It needs
+# three states, which would be three calls — but it also needs each deploy job
+# to claim a GitHub Environment, and a job that calls a reusable workflow
+# CANNOT declare `environment:`. Since `environment:` is what hands the job
+# that environment's secrets, what lets a protection rule stop it, and what
+# records the deployment, lab 5's deploy jobs are ordinary jobs, and the three
+# things this file does invisibly are two composite actions they call
+# themselves: `catshop-cert` and `catshop-state`. Lab 6 deploys nothing new at
+# all; it changes what lab 5 put there.
 #
 # `lab-04-deploy.yml` beside this file is a shim that forwards to it, so every
 # student repository pinned to that name keeps working.
@@ -20,8 +26,8 @@
 #     deploy:
 #       uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/catshop-deploy.yml@v1
 #       with:
-#         path: lab-05
-#         state_name: lab-05-dev
+#         path: lab-04
+#         state_name: lab-04
 #
 # That is the whole student-facing surface — no inputs, no secrets, nothing to
 # sign up for. Everything that is the same for everyone lives here: proving who
