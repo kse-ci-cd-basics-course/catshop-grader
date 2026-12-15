@@ -1,0 +1,644 @@
+# Reusable workflow — deploy a declared stack to the course VPS.
+#
+# Lab-agnostic on purpose: the caller says where the Terraform lives and what
+# the state is called, and that is the whole difference between two labs.
+#
+#   lab 4   path: lab-04                      -> state lab-04
+#
+# **Lab 5 does not call this file, and the reason is worth knowing.** It needs
+# three states, which would be three calls — but it also needs each deploy job
+# to claim a GitHub Environment, and a job that calls a reusable workflow
+# CANNOT declare `environment:`. Since `environment:` is what hands the job
+# that environment's secrets, what lets a protection rule stop it, and what
+# records the deployment, lab 5's deploy jobs are ordinary jobs, and the three
+# things this file does invisibly are two composite actions they call
+# themselves: `catshop-cert` and `catshop-state`. Lab 6 deploys nothing new at
+# all; it changes what lab 5 put there.
+#
+# `lab-04-deploy.yml` beside this file is a shim that forwards to it, so every
+# student repository pinned to that name keeps working.
+#
+#   permissions:
+#     contents: read
+#     id-token: write            # REQUIRED: no token, no certificate
+#
+#   jobs:
+#     deploy:
+#       uses: kse-ci-cd-basics-course/catshop-grader/.github/workflows/catshop-deploy.yml@v1
+#       with:
+#         path: lab-04
+#         state_name: lab-04
+#
+# That is the whole student-facing surface — no inputs, no secrets, nothing to
+# sign up for. Everything that is the same for everyone lives here: proving who
+# they are to the server, queueing for a deployment slot, pointing Docker at
+# their own space, binding to loopback, knowing their public URL, minting the
+# state credential, plan on a pull request and apply on main.
+#
+# What stays in the student's repository, because it is the lab: the Terraform
+# itself, and the `backend "http"` block that says their state is not on the
+# runner.
+#
+# State lives on the course server, at /tfstate/<login>/<name>, authorised by
+# the same OIDC token the certificate comes from under a different audience.
+# Before 2026-12-08 this was HCP Terraform; incident qne2h4f7 stopped a
+# free-tier student creating an organization, so the course runs its own. See
+# TFSTATE-PLAN.md.
+name: catshop-deploy
+
+on:
+  workflow_call:
+    inputs:
+      signer:
+        description: "Base URL of the course signer"
+        required: false
+        type: string
+        default: "https://grizik.tech"
+      path:
+        description: >-
+          The folder holding this stack; the Terraform is expected in
+          <path>/terraform. Required, because a default here would be a lab
+          number baked into a file that must not know one.
+        required: true
+        type: string
+      mode:
+        description: >-
+          plan, apply, or auto. auto plans on a pull request, applies on a push
+          to the default branch, and applies on a manual run from any branch —
+          which is the shape the lecture teaches, plus the escape hatch for
+          rebuilding a reaped space or trying a branch for real.
+        required: false
+        type: string
+        default: "auto"
+      state_name:
+        description: >-
+          The state this run uses, under /tfstate/<your-login>/. Left empty it
+          is the last segment of `path`, so `lab-04` and
+          `fixtures/lab-04/solution/lab-04` both resolve to `lab-04`. Say it
+          explicitly when one folder drives several states, which is what lab
+          5's three environments are.
+        required: false
+        type: string
+        default: ""
+      state_base:
+        description: "Base URL of the state backend; normally the same host as the signer"
+        required: false
+        type: string
+        default: ""
+      state_address:
+        description: >-
+          The full state URL, used verbatim when set. An override for callers
+          that are not a student: the course's own fixtures, and the examples.
+          Students leave it empty, because the login in the address has to come
+          out of the token rather than out of a file — a login typed by hand is
+          a 403 with no way to debug it.
+        required: false
+        type: string
+        default: ""
+      tf_http_username:
+        description: >-
+          The basic-auth username the `http` backend sends. The server throws it
+          away — Basic has a field for one and the credential is entirely the
+          password — so this is a readable label, not a secret. Passed
+          explicitly so the caller can see that the backend takes two halves and
+          which half matters.
+        required: false
+        type: string
+        default: "oidc"
+      state_audience:
+        description: >-
+          The `aud` claim to mint the state token with. Deliberately NOT the
+          signer's `catshop-vps`: a token good for the state backend cannot be
+          replayed at the signer for an SSH certificate, and the reverse. This is
+          an input because the audience IS the authorisation boundary, and a
+          boundary worth teaching is a boundary worth seeing in the caller.
+        required: false
+        type: string
+        default: "catshop-tfstate"
+      probe:
+        description: "After an apply, check the public URL actually answers"
+        required: false
+        type: boolean
+        default: true
+      min_replicas:
+        description: >-
+          How many distinct copies must answer /whoami. The lab requires two,
+          behind the proxy, from one resource with count.
+        required: false
+        type: number
+        default: 2
+      write_backend:
+        description: >-
+          Generate the `backend "http"` block instead of expecting one in the
+          repository. The course harness uses this; students declare their own,
+          because configuring remote state is the point of section 2.
+        required: false
+        type: boolean
+        default: false
+      reset:
+        description: >-
+          Remove everything in your space before applying. For one case only:
+          you deployed lab 4 before 9 December 2026, when the state lived in
+          HCP, so your containers exist and your new state has never heard of
+          them. Terraform then tries to create a network that is already there
+          and stops. This clears the space so the first apply starts from
+          nothing.
+        required: false
+        type: boolean
+        default: false
+      drift_check:
+        description: "Break a replica behind Terraform's back and prove the plan notices"
+        required: false
+        type: boolean
+        default: false
+      destroy:
+        description: "Tear the stack down at the end of the run"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      # The other half of the credential, and the one half that cannot be an
+      # `inputs:` entry.
+      #
+      # Two reasons, and both are worth saying out loud because "why is this one
+      # different" is the question a student should ask here:
+      #
+      #   1. `inputs:` values are not masked. A token in an input appears in the
+      #      run's parameters, in the API, and in the log of every job that
+      #      reads it. `secrets:` values are registered with the runner's masker
+      #      before any step runs.
+      #   2. An OIDC token can only be minted inside the job that uses it.
+      #      ACTIONS_ID_TOKEN_REQUEST_URL exists per job; a token handed between
+      #      jobs would have to travel through a job output, and job outputs are
+      #      not masked either. So for students this stays empty and the mint
+      #      step below does the work.
+      #
+      # Set it when the caller genuinely holds a static credential — a different
+      # backend, a self-hosted test, a fixture with a long-lived token. Then no
+      # token is minted and `state_audience` is unused.
+      tf_http_password:
+        description: "A pre-existing state credential. Empty means: mint one per run."
+        required: false
+    outputs:
+      url:
+        description: "Where the stack answers from the outside"
+        value: ${{ jobs.deploy.outputs.url }}
+      user:
+        description: "The unix space this run deployed into"
+        value: ${{ jobs.deploy.outputs.user }}
+      port:
+        description: "The loopback port the stack publishes on"
+        value: ${{ jobs.deploy.outputs.port }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30      # the slot queue alone can be 15
+    outputs:
+      url: ${{ steps.probe.outputs.url || steps.cert.outputs.url }}
+      user: ${{ steps.cert.outputs.user }}
+      port: ${{ steps.cert.outputs.port }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.path }}/terraform
+
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      # The docker provider opens a FRESH ssh session for every API call, so
+      # Terraform's default parallelism of 10 arrives at the course server as
+      # ten simultaneous logins — and the first thing that runs out is not CPU
+      # but the per-student process cap, which sshd reports as `exec request
+      # failed on channel 0` and the provider reports as your configuration
+      # being broken. Four at a time costs a few seconds and is honest.
+      TF_CLI_ARGS_plan: "-parallelism=4"
+      TF_CLI_ARGS_apply: "-parallelism=4"
+      TF_CLI_ARGS_destroy: "-parallelism=4"
+      # TF_HTTP_USERNAME and TF_HTTP_PASSWORD are set by the mint step below,
+      # not here: the password is a token with a lifetime, and minting it before
+      # the slot queue would spend that lifetime waiting.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      # ── decide plan or apply before anything expensive happens ───────────
+      - id: mode
+        name: plan or apply
+        working-directory: .
+        run: |
+          set -euo pipefail
+          want="${{ inputs.mode }}"
+          if [ "$want" = auto ]; then
+            case "${{ github.event_name }}" in
+              pull_request)
+                # Never apply from a pull request. The plan is the thing you
+                # read before it happens, and that is the shape lecture 6 argued
+                # for.
+                want=plan ;;
+              workflow_dispatch)
+                # A hand-started run is a deliberate act, from whatever branch
+                # the person chose in the dropdown, so it applies. This is how a
+                # space gets rebuilt after the 48-hour reaper has collected it,
+                # and how work on a branch gets tried for real — a plan cannot
+                # tell you whether nginx actually routes.
+                want=apply ;;
+              *)
+                if [ "${{ github.ref_name }}" = "${{ github.event.repository.default_branch }}" ]; then
+                  want=apply
+                else
+                  want=plan
+                fi ;;
+            esac
+          fi
+          echo "mode=$want" >> "$GITHUB_OUTPUT"
+          {
+            echo "this run will **$want**, from \`${{ github.ref_name }}\`"
+            if [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ] && [ "$want" = apply ]; then
+              echo
+              echo "> Applying from a branch. There is one space and one state per student, so"
+              echo "> this replaces whatever \`main\` last deployed. The lock is what stops two"
+              echo "> runs doing it at once — if another run holds it, this one says so and stops."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── the only credential in the whole lab ─────────────────────────────
+      # No key, no password, no secret for the server. The run's own OIDC token
+      # is traded for a certificate that is valid for an hour, can only run one
+      # command, and can only reach this student's own engine.
+      - id: cert
+        name: prove who this run is, and get a one-hour certificate
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: ${{ inputs.signer }}
+
+      # ── state ────────────────────────────────────────────────────────────
+      # The second credential, and the second thing minted rather than stored.
+      # A DIFFERENT audience from the certificate's on purpose: a token good for
+      # the state backend cannot be replayed at the signer to get an SSH
+      # certificate, and the reverse. Minted AFTER the slot queue, because it is
+      # only valid for an hour from issue and queueing can take fifteen minutes.
+      # Everything the backend is configured with arrives here as an input, so
+      # the caller's file is a complete description of where state lives and
+      # what authorises the write. Nothing about the backend is decided in this
+      # file except the defaults.
+      #
+      #   address   <- state_address, or state_base + the login in the token
+      #   username  <- tf_http_username        (a label; the server drops it)
+      #   password  <- secrets.tf_http_password, or minted at state_audience
+      #
+      # The address is computed from the TOKEN's login rather than taken from
+      # the caller on purpose. It is the one piece a student must not supply:
+      # typing a login produces a 403 that Terraform reports as "invalid auth",
+      # which sends them debugging a token that was never wrong.
+      - id: state
+        name: resolve the state address and credential
+        working-directory: .
+        env:
+          BASE: ${{ inputs.state_base || inputs.signer }}
+          EXPLICIT: ${{ inputs.state_address }}
+          LOGIN: ${{ steps.cert.outputs.login }}
+          NAME: ${{ inputs.state_name }}
+          STACK_PATH: ${{ inputs.path }}
+          TF_USER: ${{ inputs.tf_http_username }}
+          AUD: ${{ inputs.state_audience }}
+          GIVEN: ${{ secrets.tf_http_password }}
+        run: |
+          set -euo pipefail
+
+          # Empty means "name it after the folder". basename, not the whole
+          # path, so the course's own fixtures under fixtures/.../lab-04 resolve
+          # to the same state a student's lab-04 does.
+          [ -n "$NAME" ] || NAME=$(basename "$STACK_PATH")
+          ADDR="${EXPLICIT:-$BASE/tfstate/$LOGIN/$NAME}"
+
+          if [ -n "$GIVEN" ]; then
+            # A caller that holds a real credential. Nothing is minted and the
+            # audience is unused. Already masked by being a secret, but the
+            # masker is cheap and this file should not rely on that.
+            echo "::add-mask::$GIVEN"
+            tok="$GIVEN"
+            echo "credential: supplied by the caller"
+          else
+            tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -r .value)
+            if [ -z "$tok" ] || [ "$tok" = null ]; then
+              echo "::error title=No OIDC token::The workflow needs 'permissions: id-token: write'. Without it GitHub mints nothing and there is no way to prove who this run is."
+              exit 1
+            fi
+            echo "::add-mask::$tok"
+            echo "credential: minted this run, audience $AUD"
+          fi
+
+          # The username must not be empty: the backend sends `user:pass` and an
+          # empty user makes a header the server reads as malformed rather than
+          # as unauthenticated, which is a 400 instead of a 401.
+          [ -n "$TF_USER" ] || { echo "::error title=tf_http_username is empty::Basic auth has two fields and the backend sends both. Pass a label - 'oidc' is the course default."; exit 1; }
+
+          echo "TF_HTTP_USERNAME=$TF_USER" >> "$GITHUB_ENV"
+          echo "TF_HTTP_PASSWORD=$tok"     >> "$GITHUB_ENV"
+          echo "address=$ADDR"             >> "$GITHUB_OUTPUT"
+          echo "lock_address=$ADDR/lock"   >> "$GITHUB_OUTPUT"
+          echo "username=$TF_USER"         >> "$GITHUB_OUTPUT"
+          {
+            echo "state: \`$ADDR\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| address | \`$ADDR\` |"
+            echo "| username | \`$TF_USER\` — sent, then discarded by the server |"
+            if [ -n "$GIVEN" ]; then
+              echo "| password | supplied by the caller |"
+            else
+              echo "| password | this run's OIDC token, \`aud=$AUD\` |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: generate the backend block
+        if: inputs.write_backend
+        run: |
+          set -euo pipefail
+          # No address: init supplies it. lock_method and unlock_method are NOT
+          # decoration — the http backend defaults to the LOCK and UNLOCK verbs,
+          # which plenty of proxies refuse, and this backend speaks POST and
+          # DELETE.
+          cat > backend.tf <<'EOF'
+          terraform {
+            backend "http" {
+              lock_method    = "POST"
+              unlock_method  = "DELETE"
+              retry_wait_min = 5
+            }
+          }
+          EOF
+
+      # ── say what went wrong, because Terraform will not ──────────────────
+      # Measured 2026-12-08 with Terraform 1.9.8 and 1.17.2: the http backend
+      # DISCARDS the response body when it fails to read state. Every failure
+      # becomes one of four useless lines —
+      #
+      #   401 -> "HTTP remote state endpoint requires auth"
+      #   403 -> "HTTP remote state endpoint invalid auth"
+      #   4xx -> "Unexpected HTTP response code 422"
+      #   5xx -> "giving up after 3 attempt(s)"
+      #
+      # so a student who typed a classmate's login in `address` is told their
+      # auth is invalid, which sends them hunting through a token that is fine.
+      # The backend answers with a sentence that names the actual problem; this
+      # step is the only place it can be read. The lock endpoint is the one
+      # exception — Terraform does parse that 409 and prints who holds it.
+      - name: check the state address before Terraform hides the reason
+        id: preflight
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          TF_USER: ${{ steps.state.outputs.username }}
+        run: |
+          set -uo pipefail
+          # Same two halves the backend will send, so a failure here is the
+          # failure Terraform would have had, with the body still attached.
+          code=$(curl -sS -o /tmp/state.head -w '%{http_code}' \
+                  -u "$TF_USER:$TF_HTTP_PASSWORD" "$ADDR" || echo 000)
+          why=$(jq -r '.error // empty' /tmp/state.head 2>/dev/null || true)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            200) echo "state exists at $ADDR" ;;
+            404) echo "no state yet at $ADDR — the first apply will write it" ;;
+            401|403)
+              echo "::error title=The state backend refused this run::${why:-$code}"
+              echo "Terraform will report this as \"invalid auth\" and that is not what is wrong."
+              echo "The address in your backend.tf must carry YOUR GitHub login:"
+              echo "    $ADDR"
+              exit 1 ;;
+            503)
+              echo "::error title=Your space is not ready::${why:-$code} — re-run this job in a few minutes."
+              exit 1 ;;
+            000)
+              echo "::error title=The course server did not answer::$ADDR is unreachable. This is not a problem with your code; tell the instructor."
+              exit 1 ;;
+            *)
+              echo "::error title=The state backend answered $code::${why:-no message}"
+              exit 1 ;;
+          esac
+
+      # ── the 2026-12-08 migration, and the one error it causes ────────────
+      # State moved off HCP, so a student who had already applied has a running
+      # stack and an empty state. Terraform's first act is to create the
+      # network, the daemon says it already exists, and the message names
+      # neither the cause nor the cure:
+      #
+      #   Error: Unable to create network: Error response from daemon:
+      #   network with name catshop-net already exists
+      #
+      # Resource names belong to the student, so nothing here matches on one:
+      # the test is "the state knows of nothing and the engine has something".
+      - id: orphans
+        name: is there a stack your state has never heard of?
+        env:
+          DOCKER_HOST: ${{ steps.cert.outputs.docker_host }}
+          HAVE_STATE: ${{ steps.preflight.outputs.code }}
+        run: |
+          set -uo pipefail
+          nets=$(docker network ls --format '{{.Name}}' 2>/dev/null \
+                 | grep -vxE 'bridge|host|none' | wc -l | tr -d ' ')
+          cons=$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')
+          echo "engine has $nets of its own networks and $cons containers"
+          echo "nets=$nets cons=$cons" >> "$GITHUB_OUTPUT"
+
+      - name: clear the space, because you asked
+        if: inputs.reset
+        env:
+          DOCKER_HOST: ${{ steps.cert.outputs.docker_host }}
+        run: |
+          set -uo pipefail
+          echo "removing everything in this space before the apply"
+          ids=$(docker ps -aq) && [ -n "$ids" ] && docker rm -f $ids || true
+          docker network prune -f || true
+          docker volume prune -f || true
+          echo "containers left: $(docker ps -aq | wc -l | tr -d ' ')"
+
+      # ── the address comes from here, not from their file ─────────────────
+      # Partial backend configuration. The student's backend.tf declares
+      # `backend "http"` and the two methods; the three addresses are supplied
+      # at init, computed from the login in their token and the state name this
+      # call asked for.
+      #
+      # Why not let them hardcode it: a file with their login in it cannot be
+      # the same file in lab 5, which needs one configuration to serve three
+      # environments, and a login typed by hand is a 403 they cannot debug.
+      # -reconfigure, because a second run in the same checkout would otherwise
+      # be asked whether to migrate state between two identical backends.
+      - name: terraform init
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
+        run: |
+          set -euo pipefail
+          # Three addresses, and no credential on the command line. -backend-config
+          # values are written to .terraform/terraform.tfstate on the runner and
+          # echoed by TF_LOG=debug; the username and password travel in the
+          # environment instead, which is also where the backend looks for them.
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      # ── plan ─────────────────────────────────────────────────────────────
+      - id: plan
+        name: terraform plan
+        run: |
+          set -euo pipefail
+          set +e
+          terraform plan -no-color -detailed-exitcode -out tfplan
+          rc=$?
+          set -e
+          echo "exitcode=$rc" >> "$GITHUB_OUTPUT"
+          case $rc in
+            0) echo "::notice::nothing to change" ;;
+            2) echo "::notice::changes pending" ;;
+            *) echo "::error::plan failed"; exit 1 ;;
+          esac
+
+      # A plan that proposes to create everything, against a space that already
+      # has containers, is the migration case and not a working configuration.
+      # Said here, where the cure fits in the message.
+      - name: the orphaned-stack check
+        if: steps.mode.outputs.mode == 'apply' && !inputs.reset
+        env:
+          CONS: ${{ steps.orphans.outputs.cons }}
+          CODE: ${{ steps.preflight.outputs.code }}
+        run: |
+          set -uo pipefail
+          empty=no
+          if [ "$CODE" = 404 ]; then
+            empty=yes
+          else
+            n=$(terraform state list 2>/dev/null | wc -l | tr -d ' ')
+            [ "${n:-0}" = 0 ] && empty=yes
+          fi
+          if [ "$empty" = yes ] && [ "${CONS:-0}" != 0 ]; then
+            echo "::error title=Your space has a stack your state does not know about::Your space holds $CONS container(s), and the state this run reads is empty. Until 8 December the state lived in HCP Terraform; it now lives on the course server, so a stack you applied before then is invisible to it and the apply will fail on a network that already exists. Fix it once: Actions - lab 4 - Run workflow, tick 'reset', and run it. That clears the space so the first apply starts from nothing. You lose nothing you cannot re-apply."
+            exit 1
+          fi
+          echo "state and space agree"
+
+      - name: terraform apply
+        if: steps.mode.outputs.mode == 'apply' && steps.plan.outputs.exitcode == '2'
+        run: terraform apply -no-color -auto-approve tfplan
+
+      # ── does it serve? ───────────────────────────────────────────────────
+      - id: probe
+        name: check the public URL answers
+        if: inputs.probe && steps.mode.outputs.mode == 'apply'
+        run: |
+          set -euo pipefail
+          url=$(terraform output -raw url)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+          # Containers need a moment and Caddy needs one health pass before it
+          # will route, so this retries. A probe without a retry is a flaky
+          # grader, which is worse than no grader.
+          code=000
+          for _ in $(seq 1 30); do
+            code=$(curl -sS -o /tmp/health -w '%{http_code}' "$url/health" || true)
+            [ "$code" = 200 ] && break
+            sleep 2
+          done
+          if [ "$code" != 200 ]; then
+            echo "::error title=Your stack did not answer::$url/health returned $code after 60 seconds. The containers started but nothing served. Check 'catshop-ps' and your proxy configuration."
+            exit 1
+          fi
+          echo "health: $(cat /tmp/health)"
+
+          # How many distinct copies answered. Two is the lab's requirement, and
+          # separate connections are the only way to see it: keep-alive pins the
+          # client to whichever copy answered first.
+          seen=$(for _ in $(seq 1 8); do curl -sS "$url/whoami"; echo; done | sort -u | grep -c . || true)
+          echo "distinct copies answering: $seen (need ${{ inputs.min_replicas }})"
+          if [ "${seen:-0}" -lt "${{ inputs.min_replicas }}" ]; then
+            echo "::error::only $seen distinct copies answered"
+            exit 1
+          fi
+
+      - name: applying twice changes nothing
+        if: steps.mode.outputs.mode == 'apply'
+        run: |
+          set -euo pipefail
+          set +e
+          terraform plan -no-color -detailed-exitcode 2>&1 | tee /tmp/second.plan
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" = 0 ]; then
+            echo "::notice::second plan is empty"
+            exit 0
+          fi
+          # A daemon-wide setting on the course server lands in the container's
+          # HostConfig, and Terraform reads it back as something to remove. That
+          # is the server's doing and no configuration can satisfy it, so it is
+          # named here rather than left to look like the student's mistake.
+          if grep -qE 'log_opts|log_driver.*forces replacement' /tmp/second.plan; then
+            echo "::error title=Not your code - the course server is editing your containers::The second plan wants to replace a container because of its LOG options, which the course server's docker daemon sets and your configuration cannot. Tell the instructor and quote this line. Nothing you wrote is wrong."
+            exit 1
+          fi
+          grep -E 'must be replaced|will be (created|destroyed|updated)|# forces replacement' /tmp/second.plan | head -20 || true
+          echo "::error::a second plan still wants changes; this configuration is not convergent"
+          exit 1
+
+      # Drift is a BONUS section as of 2026-12-01, so it reports and can never
+      # cost a mark. The required pair is the stack that applies and the second
+      # plan that is empty.
+      - name: drift, and the plan that notices it
+        if: inputs.drift_check && steps.mode.outputs.mode == 'apply'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Whatever they called it. Grepping for a name this workflow invented
+          # would only ever work for the course's own fixture.
+          # A web copy publishes no port (the proxy is the only one that does)
+          # and is not the database. Stopping the proxy or postgres would prove
+          # something else entirely.
+          victim=$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' \
+                   | awk -F'\t' '$2 !~ /postgres/ && $3 == "" {print $1; exit}')
+          victim="${victim:-$(docker ps --format '{{.Names}}' | head -1)}"
+          [ -n "$victim" ] || { echo "::error::nothing is running to break"; exit 1; }
+          echo "stopping $victim behind Terraform's back"
+          docker stop "$victim" >/dev/null
+          set +e
+          terraform plan -no-color -detailed-exitcode
+          rc=$?
+          set -e
+          [ "$rc" = 2 ] || { echo "::error::plan did not notice a stopped replica (exit $rc)"; exit 1; }
+          terraform apply -no-color -auto-approve
+          url=$(terraform output -raw url)
+          code=000
+          for _ in $(seq 1 30); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "$url/health" || true)
+            [ "$code" = 200 ] && break
+            sleep 2
+          done
+          [ "$code" = 200 ] || { echo "::error::the stack did not recover"; exit 1; }
+          echo "::notice::drift detected and repaired"
+
+      - name: summary
+        if: always()
+        working-directory: .
+        run: |
+          {
+            echo "### lab 4 · ${{ steps.mode.outputs.mode }}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| your space | \`${{ steps.cert.outputs.user }}\` |"
+            echo "| your URL | ${{ steps.cert.outputs.url }} |"
+            echo "| state | \`${{ steps.state.outputs.address }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: destroy
+        if: always() && inputs.destroy
+        run: terraform destroy -no-color -auto-approve || echo "::warning::destroy failed; the course reaper will collect it"

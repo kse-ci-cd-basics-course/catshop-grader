@@ -198,3 +198,71 @@ emit_report() {  # emit_report <section>
     fi
   fi
 }
+
+
+# ── the state block, shared by every lab that keeps remote state ─────────────
+#
+# Lifted out of lab-04/verify.sh on 2026-12-09, because lab 5 asks for three
+# states and lab 6 adds a fourth shape, and three copies of these rules would
+# drift. It needs `tf_true` and `body_of`, which each lab's verify.sh defines
+# over common/read_tf.py — so nothing here knows which lab it is grading.
+#
+# The shape being graded is PARTIAL backend configuration: the block names the
+# backend type and the two methods, and the three addresses arrive at
+# `terraform init -backend-config=...` from the pipeline. That is what lets one
+# configuration serve lab 5's three environments, and it is why there is no
+# address and no credential to check for here — only to check for the ABSENCE
+# of a credential.
+#
+# Returns non-zero when the block is absent or local, so callers can stop.
+state_block_checks() {
+  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"local\"', body_of('terraform')) is not None"; then
+    bad "state:not-local" "backend \"local\" keeps the state beside the configuration — on a runner that is deleted, that is the same as no state"
+    return 1
+  fi
+  # A student working from a handout older than 2026-12-08 will have this, and
+  # it now fails at `init` with a message about a token rather than about the
+  # lab. Terraform also refuses a `cloud` block and a `backend` block together,
+  # so pasting the new one in beside the old gives a duplicate-configuration
+  # error that explains nothing either.
+  if tf_true "re.search(r'(?m)^\\s*cloud\\s*\\{', body_of('terraform')) is not None"; then
+    bad "state:http" "a \`cloud {}\` block asks for HCP Terraform, which this course no longer uses — delete it, it cannot sit beside a backend block, and see lab-04/ASSIGNMENT.md section 2"
+    return 1
+  fi
+  if tf_true "re.search(r'(?m)^\\s*backend\\s+\"http\"', body_of('terraform')) is not None"; then
+    ok "state:http" "backend \"http\" is declared, so the state outlives the runner"
+  else
+    bad "state:http" "backend.tf must declare backend \"http\" — no block at all means every run starts from nothing"
+    return 1
+  fi
+  ok "state:not-local" "the state is configured to live off this machine"
+
+  # The methods DO belong in the file: init supplies addresses, not verbs. The
+  # backend defaults to the HTTP verbs LOCK and UNLOCK, which this server
+  # answers 405 to and which many proxies refuse outright.
+  if tf_true "re.search(r'(?m)^\\s*lock_method\\s*=\\s*\"POST\"', body_of('terraform')) is not None and re.search(r'(?m)^\\s*unlock_method\\s*=\\s*\"DELETE\"', body_of('terraform')) is not None"; then
+    ok "state:verbs" "lock_method POST and unlock_method DELETE, as the backend requires"
+  else
+    bad "state:verbs" "set lock_method = \"POST\" and unlock_method = \"DELETE\" — the defaults are the LOCK and UNLOCK verbs, which this backend answers 405 to"
+  fi
+
+  # Partial configuration is the graded shape. A hardcoded address still WORKS,
+  # because init overrides it, so this is a judgement call rather than a
+  # failure — but it is a file that cannot serve three environments, and lab 5
+  # asks for exactly that.
+  if tf_true "re.search(r'(?m)^\\s*address\\s*=', body_of('terraform')) is not None"; then
+    warn "state:partial" "the address is written into backend.tf — it works, because the pipeline overrides it at init, but this file cannot serve more than one state and lab 5 needs three. Leave address, lock_address and unlock_address out and let -backend-config supply them"
+  else
+    ok "state:partial" "no address in the file — the pipeline supplies it at init, so one configuration can serve several states"
+  fi
+
+  # A credential in the backend block is the committed-token case the handout
+  # scores zero for, and it is an easy mistake because this backend really does
+  # take username and password arguments.
+  if tf_true "re.search(r'(?m)^\\s*(password|username)\\s*=', body_of('terraform')) is not None"; then
+    bad "state:no-token" "a username or password in backend.tf is a committed credential — the token is minted per run and arrives as TF_HTTP_PASSWORD"
+  else
+    ok "state:no-token" "no credential in the backend block; the token is minted per run"
+  fi
+  return 0
+}
