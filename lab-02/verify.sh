@@ -289,7 +289,9 @@ section_cache() {
   [ -n "$wfs" ] || { bad "cache:file" "no workflow to read"; return; }
   text=$(cat $wfs)
 
-  if grep -q 'actions/cache@\|cache: *pip\|cache: *npm\|cache-from:' <<<"$text"; then
+  # The value may be quoted -- `cache: "pip"` is the same setting as `cache: pip`.
+  # Yoklyrky filed this as catshop-grader#9; it cost the cache bonus.
+  if grep -qE 'actions/cache@|cache-from:|cache: *['"'"'"]?(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
     ok "cache:present" "a cache is configured"
   else
     bad "cache:present" "no actions/cache, no setup-* cache: key, no buildx cache-from"
@@ -299,7 +301,7 @@ section_cache() {
   sect "it is keyed on something that changes"
   if grep -q 'hashFiles(' <<<"$text"; then
     ok "cache:key" "the key contains hashFiles()"
-  elif grep -qE 'cache: *(pip|npm|yarn|maven|gradle)' <<<"$text"; then
+  elif grep -qE 'cache: *['"'"'"]?(pip|npm|yarn|poetry|maven|gradle)' <<<"$text"; then
     ok "cache:key" "a setup-* action, which keys on the lockfile for you"
   else
     bad "cache:key" "a key with no hashFiles() never changes, so the cache is never refreshed"
