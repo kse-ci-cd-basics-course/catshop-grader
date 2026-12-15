@@ -1,0 +1,127 @@
+name: "Catshop · point Terraform at your state, and prove the address first"
+description: >-
+  Mint this run's state credential, work out the address of one state in your
+  own space, and check that address with curl BEFORE terraform init runs — so a
+  failure says what is wrong instead of saying "invalid auth".
+
+# The caller must have granted the token, or there is nothing to mint:
+#
+#   permissions:
+#     contents: read
+#     id-token: write
+#
+# Lab 4 got all of this from inside a reusable workflow it could not see into.
+# Lab 5 needs the same three facts in a job it writes itself — because a job
+# that calls a reusable workflow cannot declare `environment:`, and an
+# environment is the whole subject of lab 5.
+
+inputs:
+  login:
+    description: >-
+      Your GitHub login, which is also the directory your state lives in. Take
+      it from the certificate step's `login` output rather than typing it: the
+      backend checks the address against the roster entry the TOKEN resolves to,
+      so a login typed by hand is a 403 that Terraform reports as a credential
+      problem.
+    required: true
+  state_name:
+    description: >-
+      The last segment of the address — one state. Lab 5 has three of them:
+      lab-05-edge, lab-05-integration, lab-05-prod.
+    required: true
+  base:
+    description: "Base URL of the state backend."
+    required: false
+    default: "https://grizik.tech"
+  audience:
+    description: >-
+      The `aud` claim to mint with. NOT the signer's `catshop-vps`: the two
+      services take different audiences on purpose, so a token good for one
+      cannot be replayed at the other. Getting this wrong is the single most
+      common failure here, and the backend says so in as many words.
+    required: false
+    default: "catshop-tfstate"
+  username:
+    description: >-
+      The basic-auth username the `http` backend sends. The server reads it and
+      throws it away — Basic has a field for a username and the credential is
+      entirely the password — so this is a readable label, not a secret.
+    required: false
+    default: "oidc"
+
+outputs:
+  address:
+    description: "The state address, which is also what you pass to `terraform init -backend-config=address=`."
+    value: ${{ steps.mint.outputs.address }}
+  lock_address:
+    description: "The lock endpoint. Leave it out of init and the backend locks nothing at all, silently."
+    value: ${{ steps.mint.outputs.lock_address }}
+  exists:
+    description: "`yes` when a state is already there, `no` on the first run. The orphan check in lab 4 was built on this."
+    value: ${{ steps.mint.outputs.exists }}
+
+runs:
+  using: composite
+  steps:
+    - id: mint
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        LOGIN: ${{ inputs.login }}
+        NAME: ${{ inputs.state_name }}
+        AUD: ${{ inputs.audience }}
+        TF_USER: ${{ inputs.username }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error title=No OIDC token::This job needs 'permissions: id-token: write'. Without it GitHub mints nothing and there is no credential for the state backend."
+          exit 1
+        fi
+        [ -n "$TF_USER" ] || { echo "::error title=username is empty::The backend sends user:pass and an empty user makes a header the server reads as malformed — a 400, not a 401. Pass a label; 'oidc' is the course default."; exit 1; }
+
+        tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -r .value)
+        [ -n "$tok" ] && [ "$tok" != null ] || { echo "::error title=Empty OIDC token::GitHub returned nothing for audience $AUD."; exit 1; }
+        echo "::add-mask::$tok"
+
+        ADDR="${BASE%/}/tfstate/$LOGIN/$NAME"
+
+        # The two halves travel in the ENVIRONMENT, not on the command line:
+        # -backend-config values are written into .terraform/ on the runner and
+        # echoed by TF_LOG=debug, and the backend looks here anyway.
+        echo "TF_HTTP_USERNAME=$TF_USER" >> "$GITHUB_ENV"
+        echo "TF_HTTP_PASSWORD=$tok"     >> "$GITHUB_ENV"
+        echo "address=$ADDR"             >> "$GITHUB_OUTPUT"
+        echo "lock_address=$ADDR/lock"   >> "$GITHUB_OUTPUT"
+
+        # ── say what is wrong, because Terraform will not ──────────────────
+        # Measured with Terraform 1.9.8 and 1.17.2: the http backend DISCARDS
+        # the server's explanation when a state read fails. Every failure
+        # becomes one of four lines, and the one you will meet — a login in the
+        # address that is not yours — arrives as "invalid auth", which sends you
+        # hunting through a token that was never wrong. This curl sends the same
+        # two halves the backend will send, with the body still attached.
+        code=$(curl -sS -o /tmp/state.head -w '%{http_code}' -u "$TF_USER:$tok" "$ADDR" || echo 000)
+        why=$(jq -r '.error // empty' /tmp/state.head 2>/dev/null || true)
+        exists=no
+        case "$code" in
+          200) exists=yes; echo "state exists at $ADDR" ;;
+          404) echo "no state yet at $ADDR — the first apply writes it" ;;
+          401|403)
+            echo "::error title=The state backend refused this run::${why:-$code}"
+            echo "Terraform will call this \"invalid auth\" and that is not what is wrong."
+            echo "The address this run used: $ADDR"
+            exit 1 ;;
+          503)
+            echo "::error title=Your space is not ready::${why:-$code} — re-run in a few minutes."
+            exit 1 ;;
+          000)
+            echo "::error title=The course server did not answer::$ADDR is unreachable. Not your code; tell the instructor."
+            exit 1 ;;
+          *)
+            echo "::error title=The state backend answered $code::${why:-no message}"
+            exit 1 ;;
+        esac
+        echo "exists=$exists" >> "$GITHUB_OUTPUT"
+        echo "state \`$ADDR\` · credential: this run's OIDC token, \`aud=$AUD\`" >> "$GITHUB_STEP_SUMMARY"
