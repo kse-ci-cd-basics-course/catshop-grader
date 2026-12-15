@@ -267,21 +267,35 @@ section_live() {
   # The whole of section 2, from the outside: this request went through Caddy,
   # so it carries X-Forwarded-For, so the rule must refuse it. 404 counts —
   # refusing to admit the route exists is a defensible answer.
+  # Is there a proxy in front of this base at all? On the course server the
+  # public URL is https://grizik.tech/<login>/ and Caddy sets X-Forwarded-For on
+  # everything it forwards, so a bare request from outside ALWAYS carries it.
+  # Against http://127.0.0.1:port there is no Caddy, a bare request carries no
+  # header, and it is then indistinguishable from the scraper's own loopback
+  # fetch — which the rule is supposed to admit. Demanding a refusal there asks
+  # the student to break the scrape, so the bare leg is only judged when the
+  # base really is fronted.
+  local fronted=no
+  case "$base" in https://*) fronted=yes ;; esac
   for e in $ENVS; do
-    local paths p okd=0 want=0 seen=""
+    local paths p okd=0 want=0 seen="" bare_open=no
     paths="/$e/metrics /$e/metrics/0"
     for p in $paths; do
-      # Plain, as a visitor: this request went through Caddy, which set
-      # X-Forwarded-For before your nginx saw it.
-      c=$(code "$base$p"); seen="$seen $p=$c"; want=$((want+1))
-      case "$c" in 403|404|401) okd=$((okd+1)) ;; esac
+      # Plain, as a visitor: behind Caddy this request arrives with
+      # X-Forwarded-For already set, so the rule must refuse it.
+      c=$(code "$base$p"); seen="$seen $p=$c"
+      case "$c" in
+        403|404|401) [ "$fronted" = yes ] && { okd=$((okd+1)); want=$((want+1)); } ;;
+        *) if [ "$fronted" = yes ]; then want=$((want+1)); else bare_open=yes; fi ;;
+      esac
       # And again with the header set here, which is what anything in front of
-      # you does. Both have to be refused: one proxy fewer in the chain must
-      # not open the endpoint.
+      # you does. This leg is the guard itself and is judged everywhere.
       c=$(code -H 'X-Forwarded-For: 203.0.113.9' "$base$p"); seen="$seen xff$p=$c"; want=$((want+1))
       case "$c" in 403|404|401) okd=$((okd+1)) ;; esac
     done
-    if [ "$okd" = "$want" ]; then
+    if [ "$okd" = "$want" ] && [ "$fronted" = no ] && [ "$bare_open" = yes ]; then
+      warn "live:$e:closed" "the guard refuses a forwarded request:$seen — but $base has no proxy in front of it, so a bare request here looks exactly like the scraper's loopback fetch and cannot be judged. Graded against your public https URL."
+    elif [ "$okd" = "$want" ]; then
       ok "live:$e:closed" "metrics refused from the internet:$seen"
     else
       bad "live:$e:closed" "metrics are readable from the internet:$seen — /metrics tells a stranger your traffic, your error rate and your route names"
