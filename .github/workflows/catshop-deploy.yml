@@ -442,8 +442,21 @@ jobs:
           HAVE_STATE: ${{ steps.preflight.outputs.code }}
         run: |
           set -uo pipefail
+          # `|| true` on the grep, and it is not decoration. GitHub runs every
+          # step under `bash -e`, `pipefail` is set above, and a student whose
+          # space holds nothing but the three default networks makes this grep
+          # match nothing and exit 1 -- which, with pipefail, is the status of
+          # the whole pipeline, which `-e` turns into a dead step. The deploy
+          # then fails before it has done anything, and the message says only
+          # `Process completed with exit code 1`.
+          #
+          # It is worst for exactly the student it should be gentlest with: an
+          # empty space is the normal state of a first deploy, and of every
+          # deploy after the 48-hour collection. Reported by Yoklyrky as
+          # catshop-grader#16 on 2026-12-15, after it cost him the lab-04
+          # deadline.
           nets=$(docker network ls --format '{{.Name}}' 2>/dev/null \
-                 | grep -vxE 'bridge|host|none' | wc -l | tr -d ' ')
+                 | { grep -vxE 'bridge|host|none' || true; } | wc -l | tr -d ' ')
           cons=$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')
           echo "engine has $nets of its own networks and $cons containers"
           echo "nets=$nets cons=$cons" >> "$GITHUB_OUTPUT"
