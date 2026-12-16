@@ -618,8 +618,25 @@ jobs:
           # something else entirely.
           victim=$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' \
                    | awk -F'\t' '$2 !~ /postgres/ && $3 == "" {print $1; exit}')
-          victim="${victim:-$(docker ps --format '{{.Names}}' | head -1)}"
-          [ -n "$victim" ] || { echo "::error::nothing is running to break"; exit 1; }
+          # NO fallback to `docker ps | head -1`. That is what used to be here,
+          # and it is a safe-looking line that is not safe: when the filter
+          # above finds nothing, the first container the engine happens to list
+          # can be the proxy -- and stopping the proxy takes the whole site
+          # down and makes the drift plan report the wrong resource, which is
+          # the opposite of what this section measures.
+          #
+          # Reported by olesia-mykhailyshyn on her lab-04 pull request, who
+          # read this and wrote her own drift workflow rather than risk it.
+          # Confirmed 2026-12-16.
+          #
+          # If no container matches, the right answer is to say so. This is a
+          # bonus section with continue-on-error, so a skip costs the student
+          # nothing, where a wrong victim costs them their stack.
+          if [ -z "$victim" ]; then
+            echo "::notice title=drift skipped::No container that publishes no port and is not the database, so there is no web copy to stop. Skipped rather than stopping something else -- this is a bonus section and cannot cost you a mark."
+            docker ps --format '  {{.Names}}  ports={{.Ports}}' || true
+            exit 0
+          fi
           echo "stopping $victim behind Terraform's back"
           docker stop "$victim" >/dev/null
           set +e
