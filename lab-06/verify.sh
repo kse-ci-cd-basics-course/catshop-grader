@@ -185,7 +185,10 @@ PY
   sect "one route per copy, and one rule that closes it"
   # Comments stripped: a template that explains what it should have done, and
   # does not do it, must not pass.
-  local mtpl; mtpl=$(cat "$LAB"/modules/*/*.tftpl 2>/dev/null | sed 's/^[[:space:]]*#.*//')
+  # `.tftpl` AND `.conf` -- see the note in lab-05/verify.sh. A server config
+  # with nothing to interpolate is a plain file, and the handout asks for the
+  # folder, not the extension.
+  local mtpl; mtpl=$(cat "$LAB"/modules/*/*.tftpl "$LAB"/modules/*/*.conf 2>/dev/null | sed 's/^[[:space:]]*#.*//')
   if has "${mtpl:-}" 'metrics'; then
     ok "nginx:copy-route" "the environment's proxy has a metrics route"
     # The route has to be generated, which means the metrics LOCATION line
@@ -202,7 +205,7 @@ PY
     bad "nginx:copy-route" "no metrics route in the environment's proxy template"
   fi
 
-  local etpl; etpl=$(cat "$LAB"/edge/*.tftpl 2>/dev/null | sed 's/^[[:space:]]*#.*//')
+  local etpl; etpl=$(cat "$LAB"/edge/*.tftpl "$LAB"/edge/*.conf 2>/dev/null | sed 's/^[[:space:]]*#.*//')
   # The VARIABLE, not the header name: every proxy_pass block sets
   # `proxy_set_header X-Forwarded-For`, so matching the name passes on a file
   # with no guard in it at all. Measured on the broken fixture.
