@@ -172,7 +172,13 @@ section_hardening() {
 
   sect "hardening, running"
   local uid sz ly
-  uid="$(docker run --rm "$IMG" id -u 2>/dev/null | tr -dc '0-9')"
+  # --entrypoint, because `docker run IMG id -u` appends the arguments to an
+  # ENTRYPOINT instead of replacing it: an image with
+  # `ENTRYPOINT ["python","app.py"]` then runs `python app.py id -u`, which
+  # starts the server and never exits, and the grading job hangs until the
+  # runner's timeout. Reported by Yoklyrky as issue #1 with the fix in #3.
+  # The toolchain check below already used --entrypoint; this line had not.
+  uid="$(docker run --rm --entrypoint id "$IMG" -u 2>/dev/null | tr -dc '0-9')"
   if [ -n "${uid:-}" ] && [ "${uid:-0}" -ne 0 ]; then
     ok "run:nonroot" "the process runs as uid $uid"
   elif [ -n "${uid:-}" ]; then
