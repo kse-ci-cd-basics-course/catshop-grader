@@ -224,9 +224,23 @@ for path in sorted(glob.glob(os.path.join(ACTDIR, "*", "action.yml")) + glob.glo
 out.append(f"COMPOSITE {composite}")
 out.append("COMPOSITEINREUSE " + ("yes" if any("/.github/actions/" in texts[n] for n in CALLED) else "no"))
 
-# one definition, not four copies
-out.append(f"TESTFILES {len({n for n, _ in TEST_SITES})}")
-out.append(f"BUILDFILES {len({n for n, _ in BUILD_SITES})}")
+# one definition, not four copies.
+#
+# Counted over this lab's pipeline only. A student who has also written lab 4 or lab 5
+# has a second workflow that legitimately builds an image, and counting every file in
+# .github/workflows made `reuse:nocopy-build` fail them for having moved on. Found
+# 2026-12-18: `MarharytaFilipovych` lost the whole required `reuse` section to her own
+# lab-5 pipeline. A file is another lab's when its name or its paths name a lab that is
+# not this one.
+def other_lab(name):
+    labs = set(re.findall(r"lab[-_ ]?0?([1-9])", name.lower()))
+    labs |= set(re.findall(r"lab-0([1-9])/", texts.get(name, "")))
+    return bool(labs) and "3" not in labs
+
+
+MINE = [n for n in docs if not other_lab(n)]
+out.append(f"TESTFILES {len({n for n, _ in TEST_SITES if n in MINE})}")
+out.append(f"BUILDFILES {len({n for n, _ in BUILD_SITES if n in MINE})}")
 
 for name, job in TEST_SITES:
     out.append(f"TESTS {name}:{job}")

@@ -400,6 +400,9 @@ caches_exist() {
 
   if [ "${size:-0}" -gt 1024 ]; then
     ok "cache:size" "$(( size / 1024 )) KB stored"
+    # the API has now shown a real entry, fetched back by its own key: the cache
+    # demonstrably works, whatever the wall clock of two runs says
+    CACHEPROVEN=1
   else
     bad "cache:size" "the newest entry holds ${size:-0} bytes — that is an empty cache"
   fi
@@ -424,7 +427,9 @@ measured() {
   [ "${times:-0}" -ge 2 ] && ok "cache:measured" "a cold time and a warm time are written down" \
                           || bad "cache:measured" "CACHE.md needs both runs timed — cold and warm"
 
-  grep -qiE 'saved|faster|delta|difference|-[0-9]' CACHE.md \
+  # 'Saving: 3s' is the delta, stated. The old pattern wanted the past tense and
+  # failed the best CACHE.md in the cohort (`alienmasterr`, found 2026-12-18).
+  grep -qiE 'sav(e|ed|es|ing|ings)|faster|quicker|shorter|delta|difference|-[0-9]' CACHE.md \
     && ok  "cache:minutes" "the saving is stated, not left to be worked out" \
     || bad "cache:minutes" "say what the cache saved — the delta is the point of the section"
 
@@ -470,6 +475,13 @@ PY
   warm=$(printf '%s\n' "${durations[@]}" | sort -n | head -1)
   if [ "$cold" -gt 0 ] && [ $(( (cold - warm) * 100 / cold )) -ge 20 ]; then
     ok "cache:runs" "the runs themselves say ${cold}s cold against ${warm}s warm"
+  elif [ "${CACHEPROVEN:-0}" = 1 ]; then
+    # A project whose cacheable step costs three seconds can never move the wall
+    # clock by a fifth, and the cache API has already shown the entry being stored
+    # and fetched back. Failing here would contradict four passing checks in this
+    # same section. Found 2026-12-18 on `alienmasterr`, whose CACHE.md explains the
+    # arithmetic correctly: 1m35s against 1m32s, all of it the pip layer.
+    warn "cache:runs" "the pasted runs took ${cold}s and ${warm}s, $(( (cold - warm) * 100 / cold ))% apart against a 20% bar — the cache is storing and restoring, so say in the pull request why the end-to-end saving is small"
   else
     bad "cache:runs" "the pasted runs took ${cold}s and ${warm}s, $(( (cold - warm) * 100 / cold ))% apart — the bar is 20%, and these two do not clear it"
   fi
