@@ -185,7 +185,10 @@ PY
   sect "one route per copy, and one rule that closes it"
   # Comments stripped: a template that explains what it should have done, and
   # does not do it, must not pass.
-  local mtpl; mtpl=$(cat "$LAB"/modules/*/*.tftpl 2>/dev/null | sed 's/^[[:space:]]*#.*//')
+  # `.tftpl` AND `.conf` -- see the note in lab-05/verify.sh. A server config
+  # with nothing to interpolate is a plain file, and the handout asks for the
+  # folder, not the extension.
+  local mtpl; mtpl=$(cat "$LAB"/modules/*/*.tftpl "$LAB"/modules/*/*.conf 2>/dev/null | sed 's/^[[:space:]]*#.*//')
   if has "${mtpl:-}" 'metrics'; then
     ok "nginx:copy-route" "the environment's proxy has a metrics route"
     # The route has to be generated, which means the metrics LOCATION line
@@ -202,7 +205,7 @@ PY
     bad "nginx:copy-route" "no metrics route in the environment's proxy template"
   fi
 
-  local etpl; etpl=$(cat "$LAB"/edge/*.tftpl 2>/dev/null | sed 's/^[[:space:]]*#.*//')
+  local etpl; etpl=$(cat "$LAB"/edge/*.tftpl "$LAB"/edge/*.conf 2>/dev/null | sed 's/^[[:space:]]*#.*//')
   # The VARIABLE, not the header name: every proxy_pass block sets
   # `proxy_set_header X-Forwarded-For`, so matching the name passes on a file
   # with no guard in it at all. Measured on the broken fixture.
@@ -392,13 +395,36 @@ section_logs() {
     return
   fi
 
-  # Every container whose name mentions the application, in both environments.
-  # Not the first four: a space with another stack in it would otherwise have
-  # this check reading somebody else's logs and reporting the id missing. Found
+  # Every container that is the application, in both environments, and NOT the
+  # whole space: a space with another stack in it would otherwise have this
+  # check reading somebody else's logs and reporting the id missing. Found
   # exactly that way while testing on a machine running two stacks at once.
-  local names; names=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E 'app' | head -12)
+  #
+  # Naming is the student's business and no handout asks for a particular word,
+  # so this cannot match on one. It used to match `app` alone, and on
+  # 2026-12-16 thirteen spaces were running a complete lab 5: twelve had called
+  # their copies `*-app-N` and one had called them `prod-web-0`,
+  # `integration-web-1` -- which is the word lab 4's own handout used. That
+  # student would have been told "Nothing is deployed, so there is nothing to
+  # read" with nine containers up.
+  #
+  # So: take everything, and remove the roles we CAN name, because the parts
+  # that are not the application are the parts the lab names for you -- a proxy,
+  # a front door, a database. What is left is the application, whatever the
+  # student called it.
+  local names
+  names=$(docker ps --format '{{.Names}}' 2>/dev/null \
+          | { grep -vEi 'proxy|edge|front|caddy|nginx-lb|(^|[-_])lb([-_]|$)|db|postgres|pgsql|redis|exporter|victoria|grafana|prometheus' || true; } \
+          | head -12)
   if [ -z "$names" ]; then
-    bad "logs:containers" "no running container whose name contains 'app'. Nothing is deployed, so there is nothing to read"
+    # Say what was actually there. "Nothing is deployed" is a guess, and it was
+    # the wrong guess for the student above.
+    local running; running=$(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')
+    if [ -n "$running" ]; then
+      bad "logs:containers" "every running container looks like a proxy, a front door or a database, so there is no application to read: $running"
+    else
+      bad "logs:containers" "nothing is running, so there is nothing to read"
+    fi
     return
   fi
   ok "logs:containers" "$(wc -l <<<"$names" | tr -d ' ') application container(s) running"

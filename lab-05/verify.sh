@@ -188,7 +188,15 @@ section_files() {
   # Comments out. The file's own explanation of why it needs a resolver
   # contains the word `resolver`, so a template with the directive deleted and
   # the comment left behind passed this check — measured on the broken fixture.
-  local etpl; etpl=$(cat "$EDGE"/*.tftpl 2>/dev/null | sed 's/^[[:space:]]*#.*//')
+  # `.tftpl` AND `.conf`. The handout asks for `lab-05/edge/**` and never names
+  # an extension, and a front door whose upstream names are literal has nothing
+  # to interpolate -- so a plain `nginx.conf` is a correct answer, and this used
+  # to read nothing at all for it. Found 2026-12-17: Anna-Yevtushenko wrote
+  # `edge/nginx.conf` with `resolver`, `rewrite` and both routes in it, and every
+  # check in this section failed while `section · live` passed 14 of 14 against
+  # the same running front door. A files check that contradicts a live check is
+  # wrong by construction.
+  local etpl; etpl=$(cat "$EDGE"/*.tftpl "$EDGE"/*.conf 2>/dev/null | sed 's/^[[:space:]]*#.*//')
   if has "${etpl:-}" 'resolver'; then
     ok "edge:resolver" "a resolver is configured, so the upstream is looked up per request"
   else
