@@ -139,10 +139,15 @@ def literal_password(body):
     attribute, and in that shape the quote comes BEFORE the word password:
     "POSTGRES_PASSWORD=hunter2". A value containing $ is interpolating
     something -- a variable, a random_password -- and passes.
+
+    A key ending in _FILE is a PATH, not a password: POSTGRES_PASSWORD_FILE
+    is how the Postgres image is told to read the value out of a mounted file,
+    which is the better answer, not the worse one. Reported by `ivasylenko1`
+    on lab 4, who had reverted to a visible password to clear this check.
     """
-    if re.search(r'(?i)"[^"\n]*password[^"\n]{0,20}=\s*[^"$\n]{3,}"', body):
+    if re.search(r'(?i)"[^"\n]*password(?![A-Za-z0-9_]*_file)[^"\n]{0,20}=\s*[^"$\n]{3,}"', body):
         return True
-    if re.search(r'(?im)^\s*\w*password\w*\s*=\s*"[^"$\n]{3,}"', body):
+    if re.search(r'(?im)^\s*\w*password(?![A-Za-z0-9_]*_file)\w*\s*=\s*"[^"$\n]{3,}"', body):
         return True
     return False
 
